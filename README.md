@@ -1,7 +1,3 @@
-# Atlas
-
-### Experimental 32-bit x86 Operating System & Systems Research Kernel
-
 <p align="center">
   <h1 align="center">Atlas</h1>
   <p align="center">
