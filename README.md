@@ -1,50 +1,79 @@
+# Atlas
+
+### Experimental 32-bit x86 Operating System & Systems Research Kernel
+
 <p align="center">
   <h1 align="center">Atlas</h1>
   <p align="center">
-    <strong>Experimental 32-bit operating system and systems research kernel built from the ground up.</strong>
+    <strong>A ground-up operating system research project exploring kernel architecture, memory management, process isolation, storage, networking, and userspace runtime design.</strong>
   </p>
   <p align="center">
-    <a href="#architecture">Architecture</a> · <a href="#current-status">Status</a> · <a href="#milestones">Milestones</a> · <a href="#building">Building</a>
+    <a href="#architecture">Architecture</a> · <a href="#current-status">Status</a> · <a href="#milestones">Milestones</a> · <a href="#building">Building</a> · <a href="#testing">Testing</a>
   </p>
 </p>
 
 ---
 
-Atlas is a systems research kernel that focuses on understanding and engineering the core layers of an operating system — from process isolation and virtual memory to filesystems, device abstractions, inter-process communication, and networking.
+Atlas is an experimental 32-bit x86 operating system and systems research kernel focused on the engineering of core operating-system abstractions.
 
-Every subsystem is built incrementally: each phase introduces a clear architectural boundary, implements it, and verifies it through QEMU-based tests before moving upward.
+The project develops from the hardware and kernel foundations upward, covering protected-mode execution, physical and virtual memory, process isolation, scheduling, system calls, filesystems, synchronization, networking, and a custom userspace runtime.
+
+Rather than treating an operating system as a single monolithic implementation, Atlas explores how independently designed subsystems can interact through explicit interfaces and well-defined ownership boundaries.
+
+Its current implementation includes:
+
+- A 32-bit x86 protected-mode kernel.
+- Physical and virtual memory management.
+- Process and thread management with timer-driven scheduling.
+- Ring 3 userspace execution and ELF32 loading.
+- A virtual filesystem with RAMFS, DevFS, and EXT2.
+- A generic block-device abstraction and RAM disk.
+- IPC pipes, synchronization primitives, and futex support.
+- A layered Ethernet, ARP, IPv4, ICMP, and UDP networking stack.
+- UDP socket integration with userspace.
+- A freestanding userspace runtime, `libatlas`, and a partial libc implementation.
 
 > [!NOTE]
-> Atlas is an experimental project. It is not intended to provide the reliability, hardware support, or completeness of production operating systems. Its purpose is experimentation, architecture exploration, and learning through implementation.
+> Atlas is an experimental operating system, not a production OS. Its subsystems have different levels of implementation and validation. The project prioritizes architectural experimentation, explicit interfaces, and incremental development over production compatibility or broad hardware support.
 
 ---
 
 ## Why Atlas?
 
-Atlas is an experiment in building an operating system as a collection of independently designed, testable subsystems.
+Atlas explores operating-system engineering through implementation rather than treating kernel architecture as an abstract topic.
 
-Rather than implementing a large feature set at once, Atlas develops upward from explicit architectural boundaries — allowing each layer to be validated before becoming infrastructure for the next.
+The project focuses on a fundamental question:
+
+**How can an operating system be constructed from explicit, independently testable mechanisms while maintaining predictable boundaries between its subsystems?**
+
+This approach influences the development of the kernel, filesystem, networking stack, and userspace runtime.
+
+Instead of implementing a complete feature set at once, Atlas develops through incremental milestones. Each milestone introduces a subsystem or extends an existing interface, with kernel-level checks and userspace test programs used to investigate its behavior.
+
+The result is a progressively evolving experimental OS in which implementation decisions, architectural constraints, and integration problems remain visible.
 
 ---
 
 ## Architecture
 
-Atlas is built as a set of independent layers with explicit boundaries between subsystems. Higher layers never depend on the implementation details of lower layers.
+Atlas is designed as a layered operating system. Kernel subsystems expose interfaces to higher layers instead of requiring consumers to understand their internal implementation.
 
 ```mermaid
 graph TD
     subgraph Userspace
-        U["User Applications"]
+        APP["Userspace Applications"]
+        CRT["CRT / Aether Runtime"]
+        LIB["libatlas / libc"]
     end
 
     subgraph Kernel
-        SC["System Calls"]
+        SC["System Call Interface"]
 
         subgraph Storage
             VFS["Virtual File System"]
-            FS["Filesystems<br/><small>RAMFS · EXT2 · DevFS</small>"]
+            FS["RAMFS · DevFS · EXT2"]
             BD["Block Device Layer"]
-            ST["Storage Drivers<br/><small>RAM Disk</small>"]
+            ST["RAM Disk"]
         end
 
         subgraph Networking
@@ -55,179 +84,317 @@ graph TD
             ICMP["ICMP"]
             ETH["Ethernet"]
             ND["Network Device Layer"]
-            NIC["NIC Drivers<br/><small>dummy0</small>"]
+            NIC["dummy0"]
         end
 
         subgraph Core
-            SCHED["Scheduler"]
             PROC["Process Manager"]
+            SCHED["Scheduler"]
             VMM["Virtual Memory"]
-            SYNC["Synchronization<br/><small>Mutex · Spinlock · WaitQueue</small>"]
-            IPC["IPC<br/><small>Pipes</small>"]
+            PMM["Physical Memory"]
+            SYNC["Synchronization"]
+            IPC["Pipes / IPC"]
         end
     end
 
-    U --> SC
-    SC --> VFS
-    SC --> SK
-    SC --> IPC
+    APP --> CRT
+    CRT --> LIB
+    LIB --> SC
 
+    SC --> VFS
     VFS --> FS
     FS --> BD
     BD --> ST
 
+    SC --> SK
     SK --> UDP
     UDP --> IP
     IP --> ARP
     IP --> ICMP
     ARP --> ETH
-    IP --> ETH
+    ICMP --> ETH
     ETH --> ND
     ND --> NIC
 
     SC --> PROC
     PROC --> VMM
+    VMM --> PMM
     PROC --> SCHED
     SCHED --> SYNC
-
-    style U fill:#4a9eff,stroke:#2d7cd4,color:#fff
-    style SC fill:#6c5ce7,stroke:#5a4bd1,color:#fff
-    style VFS fill:#00b894,stroke:#009b7d,color:#fff
-    style FS fill:#00cec9,stroke:#00b3ad,color:#fff
-    style BD fill:#00d2d3,stroke:#00b7b8,color:#fff
-    style ST fill:#55efc4,stroke:#3dd9a8,color:#000
-    style SK fill:#fd79a8,stroke:#e05d8c,color:#fff
-    style UDP fill:#e17055,stroke:#c5563f,color:#fff
-    style IP fill:#d63031,stroke:#b82728,color:#fff
-    style ARP fill:#e84393,stroke:#cc347d,color:#fff
-    style ICMP fill:#f39c12,stroke:#d4880f,color:#fff
-    style ETH fill:#fdcb6e,stroke:#e0b45e,color:#000
-    style ND fill:#ffeaa7,stroke:#e0ce8e,color:#000
-    style NIC fill:#dfe6e9,stroke:#b2bec3,color:#000
-    style SCHED fill:#a29bfe,stroke:#8c84e8,color:#fff
-    style PROC fill:#74b9ff,stroke:#5ca3e8,color:#fff
-    style VMM fill:#81ecec,stroke:#68d3d3,color:#000
-    style SYNC fill:#b2bec3,stroke:#95a5a6,color:#000
-    style IPC fill:#fab1a0,stroke:#e09a8e,color:#000
+    SC --> IPC
 ```
 
-**Design principles:**
+### Design Principles
 
-| Principle | Example |
+| Principle | Architectural Example |
 |---|---|
-| **Layer isolation** | EXT2 talks to storage through the block-device abstraction, never to the RAM disk directly |
-| **Protocol independence** | IPv4 resolves destinations through ARP, never manipulating Ethernet frames directly |
-| **Ownership clarity** | Sockets consume UDP datagrams without knowing how packets physically arrived |
-| **Hardware abstraction** | Ethernet does not depend on a particular NIC implementation |
+| **Layer isolation** | EXT2 accesses storage through the block-device interface rather than depending directly on the RAM disk implementation |
+| **Protocol independence** | IPv4 uses ARP and the Ethernet layer through their interfaces rather than constructing device-specific frames |
+| **Ownership clarity** | Socket receive queues own queued datagrams and release them when consumed |
+| **Hardware abstraction** | Network protocol implementations depend on the network-device interface, not a specific physical NIC |
+| **Explicit interfaces** | Kernel services are exposed through defined system calls and subsystem headers |
+| **Incremental validation** | New functionality is introduced alongside focused kernel or userspace tests |
 
 ---
 
 ## Current Status
 
+The tables below distinguish source implementation from completeness and testing. A feature having code in the repository does not automatically imply full POSIX compatibility, production reliability, or comprehensive validation.
+
 ### Kernel Core
 
-| Feature | Status |
+| Feature | Implementation Status |
 |---|:---:|
-| 32-bit x86 protected mode | Done |
-| GDT / TSS / IDT | Done |
-| Physical memory manager | Done |
-| Virtual memory manager | Done |
-| Per-process address spaces | Done |
-| Ring 3 userspace execution | Done |
-| Process and thread separation | Done |
-| Preemptive scheduler | Done |
-| Kernel threads | Done |
-| Synchronization (mutex, spinlock, wait queue) | Done |
-| System call infrastructure | Done |
-| Safe userspace memory access (`copy_from_user` / `copy_to_user`) | Done |
-| Pipes (IPC) | Done |
+| 32-bit x86 protected-mode boot | Implemented |
+| GDT / TSS / IDT | Implemented |
+| PIC and timer interrupt handling | Implemented |
+| Physical memory manager | Implemented |
+| Virtual memory manager | Implemented |
+| Per-process address spaces | Implemented |
+| Page fault handling | Implemented |
+| Demand paging | Implemented |
+| Copy-on-write address-space cloning | Prototype implemented |
+| Ring 3 userspace execution | Implemented |
+| Process creation and destruction | Implemented |
+| Process `fork` / `waitpid` path | Implemented |
+| ELF32 executable loading | Implemented |
+| Timer-driven round-robin scheduler | Implemented |
+| Kernel threads | Implemented |
+| Thread cloning and TLS setup | Implemented |
+| Spinlocks | Implemented |
+| Mutexes | Implemented |
+| Wait queues | Implemented |
+| Futex wait/wake operations | Implemented |
+| System-call dispatch | Implemented |
+| Userspace memory validation | Implemented |
+| `copy_from_user` / `copy_to_user` | Implemented |
+| IPC pipes | Implemented |
+
+The scheduler currently uses a fixed-size ready queue and timer-driven round-robin selection. It is an experimental scheduling implementation rather than a feature-complete scheduler with advanced policies or SMP scheduling.
+
+The virtual-memory implementation includes per-process page directories, demand paging, and copy-on-write-related paths. Further work is required around memory-management robustness and lifecycle handling.
 
 ### Virtual File System & Storage
 
-| Feature | Status |
+| Feature | Implementation Status |
 |---|:---:|
-| VFS abstraction layer | Done |
-| File descriptors (`open`, `read`, `write`, `close`, `lseek`) | Done |
-| `dup` / `dup2` | Done |
-| Mount / unmount | Done |
-| RAMFS | Done |
-| Device filesystem | Done |
-| Generic block-device layer | Done |
-| Byte-to-block translation | Done |
-| RAM disk driver | Done |
+| VFS abstraction layer | Implemented |
+| File objects and descriptor tables | Implemented |
+| `open`, `read`, `write`, `close`, `lseek` | Implemented |
+| `dup` / `dup2` | Implemented |
+| Mount / unmount interface | Implemented |
+| RAMFS | Implemented |
+| Device filesystem | Implemented |
+| Generic block-device interface | Implemented |
+| Byte-to-block translation | Implemented |
+| Read-modify-write block operations | Implemented |
+| RAM disk driver | Implemented |
+| IPC pipes through the VFS | Implemented |
+
+The storage architecture separates filesystem operations from the underlying block-device implementation.
+
+This allows filesystems such as EXT2 to access storage through a common block-device interface without depending on the RAM disk's internal mechanisms.
 
 ### EXT2 Filesystem
 
-Atlas includes an incrementally developed, writable EXT2 implementation:
+Atlas contains an incrementally developed writable EXT2 implementation.
 
-| Feature | Status |
+The implementation currently supports direct and singly-indirect data block mapping. Double and triple indirection are not implemented.
+
+| Feature | Implementation Status |
 |---|:---:|
-| Superblock and geometry validation | Done |
-| Directory traversal and lookup | Done |
-| Regular file reads (direct + singly-indirect blocks) | Done |
-| Block and inode allocation | Done |
-| Regular file writes and growth | Done |
-| File creation (`O_CREAT`) | Done |
-| Directory creation (`mkdir`) with `.` and `..` entries | Done |
-| Persistent mutation across unmount/remount | Done |
-| Deletion (`unlink`, `rmdir`) | Planned |
+| Superblock validation | Implemented |
+| Filesystem geometry and group metadata | Implemented |
+| Directory traversal and lookup | Implemented |
+| Direct-block file reads | Implemented |
+| Singly-indirect file reads | Implemented |
+| Block allocation | Implemented |
+| Inode allocation | Implemented |
+| Regular file writes and growth | Implemented |
+| File creation through `O_CREAT` | Implemented |
+| Directory creation (`mkdir`) | Implemented |
+| `.` and `..` directory entries | Implemented |
+| EXT2 metadata synchronization | Implemented |
+| File deletion (`unlink`) in filesystem/VFS backend | Implemented |
+| File block and inode reclamation | Implemented for supported block mapping |
+| Active-file unlink protection | Implemented for the current prototype |
+| Unlink behavior across remount | Covered by in-kernel tests |
+| Directory removal (`rmdir`) | Planned |
 | Rename | Planned |
-| Doubly/triply-indirect blocks | Planned |
+| Double-indirect blocks | Planned |
+| Triple-indirect blocks | Planned |
+
+**Important interface distinction:** `unlink` exists in the EXT2/VFS backend and is exercised through kernel-level tests. It is not currently registered as a userspace system call. Likewise, the presence of a VFS `mkdir` backend does not establish a userspace `mkdir` interface.
+
+The current EXT2 implementation is limited by its block-mapping support and should not be described as a complete EXT2 implementation.
 
 ### Networking
 
+Atlas contains a layered networking stack designed to separate packet processing, network protocols, and socket operations.
+
 ```mermaid
 graph LR
-    A["Userspace<br/>socket() · sendto() · recvfrom()"] --> B["Socket API"]
-    B --> C["UDP"]
-    C --> D["IPv4"]
-    D --> E["ARP"]
-    D --> F["ICMP"]
-    E --> G["Ethernet"]
-    F --> G
-    G --> H["Network Device"]
-    H --> I["dummy0"]
+    A["Userspace<br/>socket() · bind() · sendto() · recvfrom()"]
+    B["Socket API"]
+    C["UDP"]
+    D["IPv4"]
+    E["ARP"]
+    F["ICMP"]
+    G["Ethernet"]
+    H["Network Device"]
+    I["dummy0"]
 
-    style A fill:#4a9eff,stroke:#2d7cd4,color:#fff
-    style B fill:#fd79a8,stroke:#e05d8c,color:#fff
-    style C fill:#e17055,stroke:#c5563f,color:#fff
-    style D fill:#d63031,stroke:#b82728,color:#fff
-    style E fill:#e84393,stroke:#cc347d,color:#fff
-    style F fill:#f39c12,stroke:#d4880f,color:#fff
-    style G fill:#fdcb6e,stroke:#e0b45e,color:#000
-    style H fill:#dfe6e9,stroke:#b2bec3,color:#000
-    style I fill:#636e72,stroke:#2d3436,color:#fff
+    A --> B --> C --> D
+    D --> E
+    D --> F
+    E --> G
+    F --> G
+    G --> H --> I
 ```
 
-| Feature | Status |
+| Feature | Implementation Status |
 |---|:---:|
-| Packet buffer abstraction (push/pull) | Done |
-| Network device abstraction | Done |
-| Dummy NIC (deterministic testing) | Done |
-| Ethernet framing, parsing, MAC filtering | Done |
-| ARP requests, replies, and cache | Done |
-| IPv4 framing, validation, and checksum | Done |
-| IPv4 protocol demultiplexing | Done |
-| ICMP Echo Request / Reply | Done |
-| UDP with pseudo-header checksum | Done |
-| UDP port dispatch | Done |
-| Socket abstraction with receive queues | Done |
-| Blocking `recvfrom` with wait queues | Done |
-| Socket / file descriptor integration | Done |
-| Userspace `socket()`, `bind()`, `sendto()`, `recvfrom()` | Done |
-| Hardware NIC driver | Planned |
+| Packet-buffer abstraction | Implemented |
+| Packet push / pull / put operations | Implemented |
+| Network-device abstraction | Implemented |
+| Dummy NIC (`dummy0`) | Implemented |
+| Ethernet framing and parsing | Implemented |
+| MAC-address filtering | Implemented |
+| ARP requests and replies | Implemented |
+| ARP cache | Implemented |
+| IPv4 framing and validation | Implemented |
+| IPv4 checksum | Implemented |
+| IPv4 protocol demultiplexing | Implemented |
+| ICMP Echo Request / Reply | Implemented |
+| UDP packet processing | Implemented |
+| UDP pseudo-header checksum | Implemented |
+| UDP port dispatch | Implemented |
+| Socket abstraction | Implemented |
+| Socket receive queues | Implemented |
+| Blocking `recvfrom` using wait queues | Implemented |
+| Socket / file descriptor integration | Implemented |
+| Userspace `socket()` | Implemented |
+| Userspace `bind()` | Implemented |
+| Userspace `sendto()` | Implemented |
+| Userspace `recvfrom()` | Implemented |
 | TCP | Planned |
+| Loopback interface | Planned |
+| Routing table | Planned |
+| Physical NIC driver | Planned |
 
 > [!NOTE]
-> The networking stack currently uses a **dummy network device** (`dummy0`) for deterministic kernel-level testing. Hardware NIC drivers will be added in a future phase.
+> The current network stack uses the dummy network device (`dummy0`) for deterministic kernel-level experiments. This allows packet injection and transmission-path testing without requiring a physical NIC driver. The repository does not yet contain a general-purpose hardware network driver.
+
+The socket implementation currently supports IPv4 datagram sockets (`AF_INET` / `SOCK_DGRAM`). It should not be presented as a complete BSD socket API.
+
+---
+
+## Userspace Runtime
+
+Atlas includes a separate userspace runtime intended to provide a stable interface between applications and the kernel.
+
+The runtime is divided into three main components.
+
+### 1. C Runtime Startup
+
+**Location:** `runtime/crt/`
+
+The CRT provides the initial userspace startup path and system-call assembly interface.
+
+Its responsibilities include:
+
+- Entry into the userspace runtime.
+- Startup initialization.
+- Initial application handoff.
+- Low-level system-call transitions.
+
+### 2. libatlas
+
+**Location:** `runtime/libatlas/`
+
+`libatlas` contains Atlas-specific userspace wrappers and runtime functionality.
+
+The source tree includes:
+
+| Subsystem | Source Coverage |
+|---|---|
+| Process | `fork`, `execve`, `waitpid`, `getpid`, `kill`, `exit` wrapper sources |
+| Memory | `mmap`, `munmap`, `mprotect`, `brk`, allocation |
+| Filesystem | `open`, `read`, `write`, `close`, `lseek` |
+| Initialization | Runtime initialization and `getauxval` |
+| Threading | Thread creation and TLS management |
+| Networking | Socket wrapper source |
+
+The existence of a wrapper does not necessarily mean that the corresponding ABI is complete or that every operation is supported by the current kernel syscall table.
+
+### 3. Freestanding libc
+
+**Location:** `runtime/libc/`
+
+The libc implementation contains a subset of conventional C runtime functionality.
+
+The source includes:
+
+- Memory operations.
+- String operations.
+- Standard integer and utility functions.
+- Character classification.
+- Basic formatted output.
+- File-based standard I/O.
+- Environment handling.
+- Allocation support.
+- Thread and pthread-related components.
+
+This is a partial freestanding libc implementation, not a complete glibc or musl replacement.
+
+### Threading and Synchronization
+
+The userspace runtime includes experimental pthread functionality backed by Atlas thread creation, TLS setup, and futex operations.
+
+The source tree contains:
+
+- `pthread_create`
+- `pthread_join`
+- Mutex operations
+- Condition-variable operations
+- Thread startup wrappers
+- Thread-local storage allocation
+
+The pthread implementation remains experimental. For example, direct `pthread_exit` handling and full POSIX behavior require further work.
+
+### Userspace ABI Documentation
+
+**Location:** `docs/userspace-abi/`
+
+The repository includes a userspace ABI specification covering:
+
+- Process interfaces.
+- Loader interfaces.
+- Memory interfaces.
+- Thread interfaces.
+- TLS.
+- Signals.
+- vDSO design.
+- ABI versioning.
+
+The ABI documents are marked frozen, but the implementation-status document still identifies several runtime components as not started. That status does not reflect all of the source files now present in the repository.
+
+The ABI specification and implementation should therefore be treated separately: some interfaces have corresponding code, some are partial, and others remain design specifications.
 
 ---
 
 ## Milestones
 
+Atlas has developed through two broad stages:
+
+- **Milestone 1:** Establish the kernel, storage, and basic networking subsystems.
+- **Milestone 2:** Consolidate the system into a more coherent operating-system substrate with a more complete userspace and hardware-independent abstractions.
+
+The following table preserves the original milestone numbering.
+
 ```mermaid
 gantt
-    title Atlas Development Phases
+    title Atlas Development Milestones
     dateFormat X
     axisFormat %s
 
@@ -238,32 +405,34 @@ gantt
     EXT2 File Writes             :done, 4, 5
     EXT2 File Creation           :done, 5, 6
     EXT2 Directory Creation      :done, 6, 7
+    EXT2 Unlink                  :done, 7, 8
 
     section Networking
-    Network Device Layer         :done, 7, 8
-    Ethernet                     :done, 8, 9
-    ARP                          :done, 9, 10
-    IPv4                         :done, 10, 11
-    ICMP                         :done, 11, 12
-    UDP                          :done, 12, 13
-    Socket API                   :done, 13, 14
+    Network Device Layer         :done, 8, 9
+    Ethernet                     :done, 9, 10
+    ARP                          :done, 10, 11
+    IPv4                         :done, 11, 12
+    ICMP                         :done, 12, 13
+    UDP                          :done, 13, 14
+    Socket API                   :done, 14, 15
 ```
 
 | Phase | Subsystem | Description | Status |
 |:---:|---|---|:---:|
-| 15 | Storage | Generic block device layer | Done |
-| 16 | Filesystem | EXT2 read-only filesystem | Done |
-| 17A | Filesystem | EXT2 metadata allocation | Done |
-| 17B | Filesystem | EXT2 regular file writes | Done |
-| 17C | Filesystem | EXT2 file creation (`O_CREAT`) | Done |
-| 17D | Filesystem | EXT2 directory creation (`mkdir`) | Done |
-| 18A | Networking | Network device layer | Done |
-| 18B | Networking | Ethernet framing | Done |
-| 18C | Networking | ARP | Done |
-| 18D | Networking | IPv4 | Done |
-| 18E | Networking | ICMP | Done |
-| 18F | Networking | UDP | Done |
-| 18G | Networking | Socket API | Done |
+| 15 | Storage | Generic block-device layer | Implemented |
+| 16 | Filesystem | EXT2 read-only filesystem foundation | Implemented |
+| 17A | Filesystem | EXT2 metadata allocation | Implemented |
+| 17B | Filesystem | EXT2 regular file writes | Implemented |
+| 17C | Filesystem | EXT2 file creation (`O_CREAT`) | Implemented |
+| 17D | Filesystem | EXT2 directory creation (`mkdir`) | Implemented |
+| 17E | Filesystem | EXT2 unlink and file reclamation | Implemented |
+| 18A | Networking | Network-device layer | Implemented |
+| 18B | Networking | Ethernet framing | Implemented |
+| 18C | Networking | ARP | Implemented |
+| 18D | Networking | IPv4 | Implemented |
+| 18E | Networking | ICMP | Implemented |
+| 18F | Networking | UDP | Implemented |
+| 18G | Networking | Socket API | Implemented |
 
 ---
 
@@ -271,121 +440,384 @@ gantt
 
 ### Prerequisites
 
-- `gcc` (with 32-bit support)
-- `nasm` or `as` (GNU assembler)
-- `grub-mkrescue` and `xorriso`
-- `qemu-system-i386`
+The current project uses a freestanding 32-bit GCC toolchain and GNU assembler.
 
-### Build & Run
+Required tools include:
+
+- `gcc` with 32-bit compilation support.
+- GNU `as`.
+- GNU `make`.
+- `xxd`.
+- `grub2-mkrescue`.
+- `xorriso`.
+- `qemu-system-i386`.
+
+The EXT2 image-generation script additionally uses:
+
+- `dd`
+- `mke2fs`
+- `debugfs`
+
+### Build
+
+From the repository root:
 
 ```bash
-make clean && make
+make
+```
+
+The root Makefile produces:
+
+```text
+atlas.bin
+atlas.iso
+```
+
+### Run in QEMU
+
+```bash
 qemu-system-i386 -cdrom atlas.iso -serial stdio
 ```
 
-### Run with Serial Log
+The Makefile also defines a QEMU target:
 
 ```bash
-qemu-system-i386 -cdrom atlas.iso -serial file:serial.log -display none \
-    -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
+make qemu
 ```
+
+### Serial Logging
+
+```bash
+qemu-system-i386 \
+    -cdrom atlas.iso \
+    -serial file:serial.log \
+    -display none \
+    -no-reboot \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04
+```
+
+### Current Build Reproducibility Limitation
+
+The checked-in root Makefile contains a regeneration rule for `kernel/aether_blob.h` that invokes:
+
+```bash
+make -C runtime/ld
+```
+
+However, `runtime/ld/` is not present in the current repository tree.
+
+The generated `kernel/aether_blob.h` is checked into the repository, so a build that can reuse that existing artifact may proceed without invoking the missing loader-build directory.
+
+However, the root `make clean` target deletes `kernel/aether_blob.h`. A subsequent rebuild then attempts to regenerate it from the missing `runtime/ld` directory.
+
+**Consequently, `make clean && make` is not currently a reproducible clean-build procedure.**
+
+The Aether loader build dependency must be restored or the generated-artifact workflow corrected before clean builds can be considered reproducible.
 
 ---
 
 ## Repository Structure
 
+The following reflects the current source organization.
+
 ```text
 atlas/
-├── kernel/                     # Kernel source
-│   ├── arch/x86/               # x86 architecture (GDT, IDT, PIC, context switch)
-│   ├── drivers/                # Device drivers (console, serial, timer, ramdisk)
-│   ├── fs/                     # Filesystems (VFS, RAMFS, DevFS, EXT2, pipes, block)
-│   ├── lib/                    # Kernel libraries (string, memory, printf, list)
-│   ├── net/                    # Networking (ethernet, ARP, IPv4, ICMP, UDP, sockets)
-│   ├── scheduler/              # Process, thread, and scheduler management
-│   ├── sync/                   # Synchronization primitives (mutex, spinlock, waitqueue)
-│   ├── kernel.c                # Kernel entry point
-│   └── syscall.c               # System call dispatch
+├── kernel/
+│   ├── arch/x86/
+│   │   ├── gdt.c
+│   │   ├── idt.c
+│   │   ├── pic.c
+│   │   ├── switch.s
+│   │   └── interrupt.s
+│   │
+│   ├── drivers/
+│   │   ├── console.c
+│   │   ├── serial.c
+│   │   ├── timer.c
+│   │   └── ramdisk.c
+│   │
+│   ├── fs/
+│   │   ├── vfs.c
+│   │   ├── ramfs.c
+│   │   ├── devfs.c
+│   │   ├── block.c
+│   │   ├── ext2.c
+│   │   └── pipe.c
+│   │
+│   ├── net/
+│   │   ├── net.c
+│   │   ├── dummy_nic.c
+│   │   ├── ethernet.c
+│   │   ├── arp.c
+│   │   ├── ipv4.c
+│   │   ├── icmp.c
+│   │   ├── udp.c
+│   │   └── socket.c
+│   │
+│   ├── scheduler/
+│   │   ├── process.c
+│   │   ├── thread.c
+│   │   ├── scheduler.c
+│   │   ├── sleep.c
+│   │   └── kthread.c
+│   │
+│   ├── sync/
+│   │   ├── spinlock.c
+│   │   ├── mutex.c
+│   │   └── waitqueue.c
+│   │
+│   ├── pmm.c
+│   ├── vmm.c
+│   ├── syscall.c
+│   ├── uaccess.c
+│   ├── exec.c
+│   ├── futex.c
+│   ├── device.c
+│   ├── heap.c
+│   ├── kernel.c
+│   └── aether_blob.h
 │
-├── include/kernel/             # Kernel headers
-│   ├── fs/                     # VFS, block device, EXT2 headers
-│   ├── net/                    # Networking headers
-│   ├── scheduler/              # Scheduler headers
-│   └── sync/                   # Synchronization headers
+├── include/
+│   ├── arch/x86/
+│   ├── atlas/
+│   ├── drivers/
+│   ├── kernel/
+│   │   ├── fs/
+│   │   ├── net/
+│   │   ├── scheduler/
+│   │   └── sync/
+│   └── lib/
 │
 ├── runtime/
-│   ├── libc/                   # Freestanding C library (stdio, stdlib, string, malloc, pthread)
-│   ├── libatlas/               # Atlas system library (syscall wrappers, process, memory, sockets)
-│   └── crt/                    # C runtime startup
+│   ├── crt/
+│   ├── libatlas/
+│   │   ├── include/
+│   │   └── src/
+│   └── libc/
+│       ├── include/
+│       ├── src/
+│       └── tests/
 │
 ├── tests/
-│   ├── userspace_apps/         # Userspace test programs (source)
-│   └── userspace/              # Userspace binary blobs and linker scripts
+│   ├── userspace_apps/
+│   └── userspace/
 │
-├── scripts/                    # Build and utility scripts
-├── docs/                       # Architecture documents and design records
-├── Makefile                    # Top-level build system
-├── linker.ld                   # Kernel linker script
-├── grub.cfg                    # GRUB bootloader configuration
+├── scripts/
+│   └── build_ext2.sh
+│
+├── docs/
+│   ├── adr/
+│   ├── userspace-abi/
+│   ├── memory_layout.md
+│   ├── PHILOSOPHY.md
+│   ├── ROADMAP.md
+│   └── status.md
+│
+├── Makefile
+├── linker.ld
+├── grub.cfg
 └── .gitignore
 ```
+
+The `tests/userspace/` directory contains generated binary-to-header artifacts used to embed test applications into the kernel image. The application source code lives under `tests/userspace_apps/`.
 
 ---
 
 ## Testing
 
-Atlas is tested by building the kernel and booting it under QEMU. Each milestone includes dedicated kernel-level and integration tests that verify behavior across subsystem boundaries.
+Atlas uses a combination of kernel boot-time tests, injected packet tests, and separate libc test programs.
 
-<details>
-<summary><strong>Test Coverage</strong></summary>
+There is currently no root-level `make test` target. Kernel tests are invoked by the boot path and report results through the kernel logging system.
 
-| Area | Tests |
+### Kernel and Filesystem Tests
+
+The kernel initialization code includes tests for:
+
+- Address-space isolation between processes.
+- EXT2 directory creation and directory-entry handling.
+- EXT2 rollback behavior.
+- EXT2 `unlink` behavior.
+- Inode and block reclamation.
+- File deletion and remount persistence.
+- Rejection of attempts to unlink directories.
+- Protection against unlinking active files in the tested path.
+
+The EXT2 unlink tests include a larger file case that exercises reclamation across direct and singly-indirect data blocks.
+
+### Networking Tests
+
+The kernel boot path contains packet-level tests for:
+
+| Layer | Test Coverage |
 |---|---|
-| **Kernel** | Process isolation, context switching, kernel threads |
-| **Syscalls** | `fork`, `exec`, `waitpid`, `exit`, `getpid`, `kill` |
-| **Memory** | Virtual memory mapping, `mmap`, `brk`, page fault handling |
-| **IPC** | Pipe read/write, pipe synchronization |
-| **VFS** | File descriptor operations, `dup`/`dup2` |
-| **EXT2** | Read, write, create, `mkdir`, persistence across remount |
-| **Block Device** | Byte-granularity I/O, unaligned access, read-modify-write |
-| **Networking** | Packet buffer ops, Ethernet parsing, ARP resolution, IPv4 validation |
-| **Transport** | ICMP echo, UDP checksum, UDP port dispatch |
-| **Sockets** | Socket creation, bind, blocking `recvfrom`, queue limits, `sendto`, close |
-| **Userspace** | Full end-to-end userspace networking via `socktest` |
-| **Threading** | `pthread_create`, mutex, TLS |
+| ARP | Request transmission, cache updates, replies, truncated-frame rejection |
+| IPv4 | Header validation, checksum, protocol dispatch, packet rejection |
+| ICMP | Echo Request / Reply, invalid checksum, unsupported message handling |
+| UDP | Valid packet reception, checksum validation, invalid length and truncation handling |
+| Sockets | Receive queues, blocking receive, packet injection, queue limits |
 
-</details>
+These tests use the dummy network device, not a physical Ethernet NIC.
+
+### Userspace Integration
+
+The kernel embeds test applications in RAMFS and contains a userspace execution path.
+
+The current boot path launches `/bin/socktest` and uses a kernel-side injector thread to send test UDP packets to the dummy interface.
+
+Other userspace applications are included as build inputs and embedded blobs, including programs for:
+
+- File operations.
+- Memory tests.
+- Page faults.
+- Threads and pthread behavior.
+- Pipes.
+- Block-device and filesystem tests.
+- Socket tests.
+
+Their existence in the source tree does not mean every application is automatically executed by the current boot path.
+
+### Synchronization Tests
+
+The kernel starts multiple threads that contend for a mutex and enter and leave critical sections, exercising the scheduler and blocking synchronization path.
+
+### libc Unit Tests
+
+The libc component has its own test Makefile:
+
+```bash
+make -C runtime/libc/tests
+make -C runtime/libc/tests run
+```
+
+These tests cover selected libc functions, including memory, strings, formatted output, standard I/O, environment handling, allocation, and utility functions.
+
+They are separate from the kernel's QEMU boot-time tests.
 
 ---
 
 ## Development Philosophy
 
-Atlas is developed with the following principles:
+Atlas follows a research-oriented development process based on explicit subsystem boundaries.
 
-- **Incremental design** — each phase introduces one clear boundary
-- **Layer isolation** — subsystems communicate only through defined interfaces
-- **Explicit ownership** — buffers, descriptors, and allocations have clear lifetimes
-- **Defensive validation** — inputs are validated at every boundary crossing
-- **Hardware independence** — abstractions separate policy from mechanism
-- **Test-driven milestones** — every phase is verified before moving upward
+- **Incremental design** — implement a subsystem in focused milestones rather than introducing large, tightly coupled changes.
+- **Layer isolation** — higher-level interfaces should not depend unnecessarily on lower-level implementation details.
+- **Explicit ownership** — memory regions, buffers, file references, and lifecycle transitions should have identifiable owners.
+- **Defensive validation** — validate inputs at boundaries between kernel, userspace, filesystem, and network components.
+- **Hardware independence** — separate the protocol and policy mechanisms from individual device implementations.
+- **ABI-first development** — document interface contracts before treating them as stable.
+- **Measurable performance** — justify optimizations with measurements rather than assumptions.
+- **Test-driven milestones** — introduce focused tests alongside new functionality.
+- **Documentation as architecture** — distinguish an architectural specification from source implementation and tested behavior.
 
 ---
 
 ## Roadmap
 
-Near-term development areas include:
+Atlas has established a foundation for further operating-system development. The next stage focuses on completing existing abstractions, improving userspace, and reducing dependence on QEMU-specific testing mechanisms.
 
-- TCP state machine and connection management
-- Hardware NIC driver (e.g., Intel e1000)
-- Filesystem operations (`unlink`, `rename`)
-- Doubly/triply-indirect EXT2 blocks
-- Loopback interface
-- Routing table
+### 19 — Networking Hardware & Core Completion
 
-The long-term direction is to evolve Atlas into a progressively more complete experimental OS with independently developed kernel components and a usable userspace.
+**19A — Loopback Interface**
+
+Implement a loopback network device (`lo0`) to provide a permanent regression environment that does not depend on emulator packet injection.
+
+**19B — Routing Table**
+
+Introduce destination, netmask, gateway, device, and metric-based routing so that IPv4 transmission is not tied to a single network interface.
+
+**19C — Real NIC Driver**
+
+Implement a physical NIC driver, such as Intel e1000, covering PCI discovery, device registers, TX/RX descriptor rings, initialization, and interrupt handling.
+
+### 20 — Complete the Writable Filesystem
+
+**20A — Userspace `unlink()` Integration**
+
+Expose the existing EXT2/VFS unlink operation through a carefully defined userspace syscall and runtime interface.
+
+**20B — `rmdir()`**
+
+Implement directory removal with empty-directory validation and correct handling of `.` and `..`.
+
+**20C — `rename()`**
+
+Implement namespace changes across directory boundaries, including proper source and destination handling.
+
+**20D — EXT2 Double/Triple Indirection**
+
+Extend the existing block mapper to support doubly- and triply-indirect block pointers, enabling larger files.
+
+### 21 — Kernel Networking: TCP
+
+**21A — TCP Core**
+
+Introduce the TCP socket and segment structures and the TCP state machine.
+
+**21B — Connection Establishment**
+
+Implement the three-way handshake and connection lifecycle.
+
+**21C — Reliable Data Transfer**
+
+Implement acknowledgements, receiving windows, retransmission, and duplicate handling.
+
+**21D — TCP Socket API**
+
+Expose `listen()`, `accept()`, `connect()`, `send()`, and `recv()` through the userspace interface.
+
+### 22 — Userspace Foundation
+
+**22A — Shell**
+
+Develop an Atlas shell with basic builtins and command execution.
+
+**22B — Core Utilities**
+
+Move toward independently executed userspace utilities instead of relying primarily on kernel-embedded test applications.
+
+**22C — Networking Utilities**
+
+Develop tools such as `ping`, `udp-send`, `ifconfig`, and `ip` to exercise the networking stack.
+
+### 23 — Kernel Infrastructure Upgrade
+
+**23A — Memory Management**
+
+Improve heap allocation, page allocation efficiency, and memory-debugging infrastructure. Investigate slab or object allocation.
+
+**23B — Buffer / Cache Layer**
+
+Introduce buffer caching, dirty tracking, and writeback behavior to reduce direct synchronous block operations.
+
+**23C — Kernel Diagnostics**
+
+Improve panic handling, assertions, stack traces, memory diagnostics, and structured subsystem logging.
+
+### 24 — Hardware and Boot Environment
+
+**24A — Hardware Discovery**
+
+Reduce dependency on emulator-specific assumptions through ACPI, PCI enumeration, interrupt-controller refinement, and storage-device exploration.
+
+---
+
+## Long-Term Direction
+
+The long-term objective is to evolve Atlas into a more complete experimental operating system with:
+
+- A stable kernel/userspace ABI.
+- A more mature process and thread model.
+- A complete virtual filesystem and writable storage stack.
+- TCP and a hardware-backed network-device layer.
+- A usable shell and standalone userspace utilities.
+- More robust memory allocation and diagnostics.
+- Better hardware discovery and platform independence.
+
+Atlas remains a systems research project. Its value lies in the engineering of the abstractions themselves, the interactions between them, and the evidence gathered while bringing the system together.
 
 ---
 
 <p align="center">
-  <sub>Atlas is an experimental systems research project.</sub>
+  <b>Atlas</b><br>
+  <em>Building an operating system, one boundary at a time.</em>
 </p>
