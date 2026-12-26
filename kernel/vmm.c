@@ -575,16 +575,42 @@ fail_rollback:
     return NULL;
 }
 
-void vmm_destroy_directory(uint32_t *phys_dir) {
-    if (!phys_dir) return;
+bool vmm_destroy_directory(uint32_t *phys_dir) {
+    phys_addr_t target_phys = (phys_addr_t)phys_dir;
+    if (target_phys == 0 || (target_phys & (PAGE_SIZE - 1)) != 0) {
+        return false;
+    }
 
+    phys_addr_t kernel_phys = VIRT_TO_PHYS(boot_page_directory);
+    if (target_phys == kernel_phys) {
+        return false;
+    }
+
+    /* Validate active CR3 and exclusive PMM frame ownership under vmm_temp_lock
+     * (preserving lock order vmm_temp_lock -> pmm_lock). Refusals return false;
+     * internal temporary-slot mapping failures panic loudly after unlocking. */
     uint32_t irq_flags;
     spin_lock_irqsave(&vmm_temp_lock, &irq_flags);
+
+    phys_addr_t current_cr3 = vmm_get_current_cr3() & 0xFFFFF000;
+    if (target_phys == current_cr3) {
+        spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
+        return false;
+    }
+
+    /* Reject out-of-range, reserved/pinned, already-freed (refcount == 0), or
+     * unexpectedly shared (refcount > 1) directory frames. */
+    if (pmm_get_refcount(target_phys) != 1) {
+        spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
+        return false;
+    }
+
     bool destroyed = vmm_destroy_directory_locked(phys_dir);
     spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
     if (!destroyed) {
         panic("vmm_destroy_directory: temp slot mapping failed during destruction");
     }
+    return true;
 }
 
 bool vmm_sync_kernel_pdes(phys_addr_t target_phys_dir) {

@@ -264,7 +264,12 @@ void address_space_destroy(address_space_t *as) {
     if (!as) return;
     
     if (as->page_directory) {
-        vmm_destroy_directory(as->page_directory);
+        if (!vmm_destroy_directory(as->page_directory)) {
+            log_error("address_space_destroy: refusing to free address space 0x%x (pd=0x%x active or invalid)",
+                      (uint32_t)as, (uint32_t)as->page_directory);
+            return;
+        }
+        as->page_directory = NULL;
     }
     
     kfree(as);
