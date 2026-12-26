@@ -1150,6 +1150,162 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
         #undef M23B_EXPECT
     }
 
+    // M2.3c: PMM locking, refcount, reserved-frame, contiguous, and OOM rollback tests
+    {
+        extern uint32_t kernel_start;
+        int m23c_pass = 0;
+        int m23c_fail = 0;
+
+        #define M23C_EXPECT(name, expr, expected) do { \
+            bool _got = (expr); \
+            if (_got == (expected)) { \
+                m23c_pass++; \
+            } else { \
+                m23c_fail++; \
+                log_error("M2.3c FAIL: %s (got %d, expected %d)", name, _got, (int)(expected)); \
+            } \
+        } while (0)
+
+        uint32_t baseline_free = pmm_get_free_frames();
+        uint32_t baseline_used = pmm_get_used_frames();
+        uint32_t total = pmm_get_total_frames();
+        M23C_EXPECT("stats_sum_matches_total", baseline_free + baseline_used == total, true);
+
+        /* 1. Reserved, zero, unaligned, and out-of-range frames */
+        phys_addr_t kstart_phys = VIRT_TO_PHYS(&kernel_start) & 0xFFFFF000;
+        M23C_EXPECT("reserved_zero_refcount_0", pmm_get_refcount(0) == 0, true);
+        M23C_EXPECT("reserved_zero_ref_rejected", pmm_ref_frame(0), false);
+        M23C_EXPECT("reserved_zero_free_rejected", pmm_free_frame(0), false);
+        M23C_EXPECT("reserved_kernel_refcount_0", pmm_get_refcount(kstart_phys) == 0, true);
+        M23C_EXPECT("reserved_kernel_ref_rejected", pmm_ref_frame(kstart_phys), false);
+        M23C_EXPECT("reserved_kernel_free_rejected", pmm_free_frame(kstart_phys), false);
+        M23C_EXPECT("unaligned_ref_rejected", pmm_ref_frame(0x1004), false);
+        M23C_EXPECT("unaligned_free_rejected", pmm_free_frame(0x1004), false);
+        M23C_EXPECT("unaligned_refcount_0", pmm_get_refcount(0x1004) == 0, true);
+        M23C_EXPECT("oob_ref_rejected", pmm_ref_frame(0xFFFFF000), false);
+        M23C_EXPECT("oob_free_rejected", pmm_free_frame(0xFFFFF000), false);
+        M23C_EXPECT("counters_unchanged_after_bad_ops",
+                    pmm_get_free_frames() == baseline_free && pmm_get_used_frames() == baseline_used, true);
+
+        /* 2. Allocation / ref / free lifecycle and double-free rejection */
+        phys_addr_t f = pmm_alloc_frame();
+        M23C_EXPECT("alloc_nonzero", f != 0, true);
+        M23C_EXPECT("alloc_refcount_1", pmm_get_refcount(f) == 1, true);
+        M23C_EXPECT("alloc_decrements_free", pmm_get_free_frames() == baseline_free - 1, true);
+        M23C_EXPECT("ref_to_2", pmm_ref_frame(f) && pmm_get_refcount(f) == 2, true);
+        M23C_EXPECT("ref_to_3", pmm_ref_frame(f) && pmm_get_refcount(f) == 3, true);
+        M23C_EXPECT("free_to_2", pmm_free_frame(f) && pmm_get_refcount(f) == 2, true);
+        M23C_EXPECT("free_to_1", pmm_free_frame(f) && pmm_get_refcount(f) == 1, true);
+        M23C_EXPECT("free_to_0_reclaims",
+                    pmm_free_frame(f) && pmm_get_refcount(f) == 0 && pmm_get_free_frames() == baseline_free, true);
+        M23C_EXPECT("double_free_rejected", pmm_free_frame(f), false);
+        M23C_EXPECT("ref_on_free_rejected", pmm_ref_frame(f), false);
+        M23C_EXPECT("counters_unchanged_after_double_free",
+                    pmm_get_free_frames() == baseline_free && pmm_get_used_frames() == baseline_used, true);
+
+        /* 3. >255 references (32-bit refcount, no overflow panic) */
+        phys_addr_t f260 = pmm_alloc_frame();
+        bool ref260_ok = (f260 != 0);
+        for (int i = 0; i < 260 && ref260_ok; i++) {
+            ref260_ok = pmm_ref_frame(f260);
+        }
+        M23C_EXPECT("ref_260_ok", ref260_ok && pmm_get_refcount(f260) == 261, true);
+        bool free260_ok = true;
+        for (int i = 0; i < 260 && free260_ok; i++) {
+            free260_ok = pmm_free_frame(f260);
+        }
+        M23C_EXPECT("free_260_to_1", free260_ok && pmm_get_refcount(f260) == 1, true);
+        M23C_EXPECT("final_free_260_reclaims",
+                    pmm_free_frame(f260) && pmm_get_refcount(f260) == 0 && pmm_get_free_frames() == baseline_free, true);
+
+        /* 4. Contiguous allocation and zero/over-limit rejection */
+        M23C_EXPECT("contig_zero_returns_0", pmm_alloc_contiguous(0) == 0, true);
+        M23C_EXPECT("contig_too_large_returns_0", pmm_alloc_contiguous(total + 1) == 0, true);
+        phys_addr_t contig = pmm_alloc_contiguous(4);
+        M23C_EXPECT("contig_4_nonzero", contig != 0, true);
+        M23C_EXPECT("contig_4_free_delta", pmm_get_free_frames() == baseline_free - 4, true);
+        bool contig_rc_ok = true;
+        bool contig_free_ok = true;
+        for (uint32_t i = 0; i < 4; i++) {
+            if (pmm_get_refcount(contig + i * PAGE_SIZE) != 1) contig_rc_ok = false;
+        }
+        for (uint32_t i = 0; i < 4; i++) {
+            if (!pmm_free_frame(contig + i * PAGE_SIZE)) contig_free_ok = false;
+        }
+        M23C_EXPECT("contig_4_refcounts_1", contig_rc_ok, true);
+        M23C_EXPECT("contig_4_freed_cleanly", contig_free_ok && pmm_get_free_frames() == baseline_free, true);
+
+#ifdef ATLAS_PMM_TESTING
+        /* 5. Compile-time forced OOM (never drains real physical memory) */
+        uint32_t oom_free = pmm_get_free_frames();
+        uint32_t oom_used = pmm_get_used_frames();
+        pmm_test_set_force_oom(true);
+        M23C_EXPECT("forced_oom_single_returns_0", pmm_alloc_frame() == 0, true);
+        M23C_EXPECT("forced_oom_contig_returns_0", pmm_alloc_contiguous(4) == 0, true);
+        M23C_EXPECT("forced_oom_counters_unchanged",
+                    pmm_get_free_frames() == oom_free && pmm_get_used_frames() == oom_used, true);
+        pmm_test_clear_oom();
+        phys_addr_t after_oom = pmm_alloc_frame();
+        M23C_EXPECT("alloc_recovers_after_oom", after_oom != 0 && pmm_free_frame(after_oom), true);
+
+        /* 6. Mid-clone OOM rollback in vmm_clone_address_space() */
+        phys_addr_t parent_frame = vmm_translate(0x400000) & 0xFFFFF000;
+        uint32_t parent_rc_before = pmm_get_refcount(parent_frame);
+        uint32_t clone_free_before = pmm_get_free_frames();
+        /* Allow 1 allocation (new_dir_phys), fail on the 2nd (first user PT) */
+        pmm_test_set_oom_after(1);
+        uint32_t *cloned_fail_pd = vmm_clone_address_space();
+        pmm_test_clear_oom();
+        M23C_EXPECT("clone_oom_returns_null", cloned_fail_pd == NULL, true);
+        M23C_EXPECT("clone_oom_restores_free_frames", pmm_get_free_frames() == clone_free_before, true);
+        M23C_EXPECT("clone_oom_restores_parent_refcount", pmm_get_refcount(parent_frame) == parent_rc_before, true);
+
+        /* Also test failure AFTER cloning PD[1] by temporarily adding a page in PD[2] */
+        uint32_t *pd_cur = (uint32_t *)0xFFFFF000;
+        if (!(pd_cur[2] & PAGE_PRESENT)) {
+            phys_addr_t p_extra = pmm_alloc_frame();
+            if (p_extra && vmm_map(0x800000, p_extra, PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+                phys_addr_t pt2_extra = pd_cur[2] & 0xFFFFF000;
+                uint32_t p400_rc = pmm_get_refcount(parent_frame);
+                uint32_t mid_free = pmm_get_free_frames();
+                /* Allow 2 allocs (new_dir_phys + PD[1]'s PT), fail on PD[2]'s PT */
+                pmm_test_set_oom_after(2);
+                uint32_t *cloned_mid_pd = vmm_clone_address_space();
+                pmm_test_clear_oom();
+                M23C_EXPECT("clone_mid_oom_returns_null", cloned_mid_pd == NULL, true);
+                M23C_EXPECT("clone_mid_oom_restores_free_frames", pmm_get_free_frames() == mid_free, true);
+                M23C_EXPECT("clone_mid_oom_restores_parent_refcount", pmm_get_refcount(parent_frame) == p400_rc, true);
+                /* Verify parent writable PTE kept PAGE_WRITE and stays writable/intact */
+                uint32_t *pt1 = (uint32_t *)(0xFFC00000 + 1 * PAGE_SIZE);
+                M23C_EXPECT("clone_mid_oom_preserves_parent_write_bit",
+                            (pt1[0] & PAGE_WRITE) != 0 && vmm_check_user_access(0x400000, 4, true), true);
+                volatile uint32_t *p400 = (volatile uint32_t *)0x400000;
+                uint32_t orig_val = *p400;
+                *p400 = 0x5A5A5A5A;
+                bool write_ok = (*p400 == 0x5A5A5A5A);
+                *p400 = orig_val;
+                M23C_EXPECT("clone_mid_oom_parent_write_ok",
+                            write_ok && *p400 == orig_val && pmm_get_free_frames() == mid_free, true);
+
+                /* Restore PD[2] and free extra test frames */
+                vmm_unmap(0x800000);
+                pd_cur[2] = 0;
+                vmm_invalidate(0x800000);
+                vmm_invalidate(0xFFC02000);
+                if (pt2_extra) pmm_free_frame(pt2_extra);
+                pmm_free_frame(p_extra);
+            }
+        }
+#endif
+
+        if (m23c_fail == 0) {
+            log_info("M2.3c PMM Hardening Tests: PASS (%d/%d)", m23c_pass, m23c_pass + m23c_fail);
+        } else {
+            log_error("M2.3c PMM Hardening Tests: FAIL (%d passed, %d failed)", m23c_pass, m23c_fail);
+        }
+        #undef M23C_EXPECT
+    }
+
     // Continue running using Proc A's address space since it has the kernel mapped!
 
     log_info("Preparing to launch first user process...");

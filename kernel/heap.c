@@ -72,14 +72,28 @@ static bool expand_heap(size_t required_bytes) {
         return false;
     }
     
+    uint32_t mapped_base = current_heap_end;
+    size_t mapped_count = 0;
     for (size_t i = 0; i < pages_needed; i++) {
         phys_addr_t frame = pmm_alloc_frame();
-        if (!frame) {
+        if (!frame || !vmm_map(current_heap_end, frame, PAGE_PRESENT | PAGE_WRITE)) {
+            if (frame) {
+                pmm_free_frame(frame);
+            }
+            while (mapped_count > 0) {
+                mapped_count--;
+                current_heap_end -= PAGE_SIZE;
+                phys_addr_t prev = vmm_translate(current_heap_end) & 0xFFFFF000;
+                vmm_unmap(current_heap_end);
+                if (prev) pmm_free_frame(prev);
+                stat_mapped_pages--;
+            }
+            current_heap_end = mapped_base;
             log_error("Heap expansion failed: out of physical memory!");
             return false;
         }
-        vmm_map(current_heap_end, frame, PAGE_PRESENT | PAGE_WRITE);
         current_heap_end += PAGE_SIZE;
+        mapped_count++;
         stat_mapped_pages++;
     }
     

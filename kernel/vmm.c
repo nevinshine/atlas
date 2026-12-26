@@ -40,7 +40,16 @@ static void page_fault_handler(registers_t *regs) {
 
                         // Demand Paging
                         phys_addr_t paddr = pmm_alloc_frame();
-                        if (!paddr) panic("Out of memory during demand paging!");
+                        if (!paddr) {
+                            if (us) {
+                                /* Avoid kernel panic on unprivileged OOM; fall through to the
+                                 * existing user fault-termination path. Safe deferred CR3
+                                 * teardown is coordinated with M2.3d. */
+                                log_error("Out of memory during user demand paging!");
+                                break;
+                            }
+                            panic("Out of memory during demand paging!");
+                        }
 
                         if (!vmm_map(page_aligned, paddr, curr->flags)) {
                             pmm_free_frame(paddr);
@@ -67,16 +76,30 @@ static void page_fault_handler(registers_t *regs) {
                             
                             // Allocate a new physical frame
                             phys_addr_t new_paddr = pmm_alloc_frame();
-                            if (!new_paddr) panic("Out of memory during COW!");
+                            if (!new_paddr) {
+                                if (us) {
+                                    /* Avoid kernel panic on unprivileged OOM; coordinated
+                                     * with M2.3d deferred address-space teardown. */
+                                    log_error("Out of memory during user COW fault!");
+                                    break;
+                                }
+                                panic("Out of memory during COW!");
+                            }
                             
                             // Temporarily map it to copy data
                             uint32_t temp_virt = 0xE0001000;
-                            vmm_map(temp_virt, new_paddr, PAGE_PRESENT | PAGE_WRITE);
+                            if (!vmm_map(temp_virt, new_paddr, PAGE_PRESENT | PAGE_WRITE)) {
+                                pmm_free_frame(new_paddr);
+                                break;
+                            }
                             memcpy((void *)temp_virt, (void *)page_aligned, PAGE_SIZE);
                             vmm_unmap(temp_virt);
                             
                             // Remap the original virtual address to the new frame, making it writable
-                            vmm_map(page_aligned, new_paddr, curr->flags);
+                            if (!vmm_map(page_aligned, new_paddr, curr->flags)) {
+                                pmm_free_frame(new_paddr);
+                                break;
+                            }
                             
                             // Decrease refcount of the old physical frame
                             pmm_free_frame(old_paddr);
@@ -367,7 +390,10 @@ uint32_t *vmm_clone_directory(void) {
     // We can use a temporary mapping at the top of the kernel heap, or map it dynamically.
     // For simplicity, we map it to 0xE0000000 temporarily.
     uint32_t temp_virt = 0xE0000000;
-    vmm_map(temp_virt, new_dir_phys, PAGE_PRESENT | PAGE_WRITE);
+    if (!vmm_map(temp_virt, new_dir_phys, PAGE_PRESENT | PAGE_WRITE)) {
+        pmm_free_frame(new_dir_phys);
+        return NULL;
+    }
     
     uint32_t *new_dir = (uint32_t *)temp_virt;
     memset(new_dir, 0, 4096);
@@ -390,7 +416,10 @@ uint32_t *vmm_clone_address_space(void) {
     if (!new_dir_phys) return NULL;
     
     uint32_t temp_virt = 0xE0002000;
-    vmm_map(temp_virt, new_dir_phys, PAGE_PRESENT | PAGE_WRITE);
+    if (!vmm_map(temp_virt, new_dir_phys, PAGE_PRESENT | PAGE_WRITE)) {
+        pmm_free_frame(new_dir_phys);
+        return NULL;
+    }
     uint32_t *new_dir = (uint32_t *)temp_virt;
     memset(new_dir, 0, 4096);
     
@@ -402,42 +431,73 @@ uint32_t *vmm_clone_address_space(void) {
     // Recursive mapping
     new_dir[1023] = new_dir_phys | PAGE_PRESENT | PAGE_WRITE;
     
-    // Copy user PDEs (0 to 767) with COW
+    // Pass 1: Allocate child PTs, take frame references, and populate child PTEs
+    // read-only for writable pages WITHOUT mutating parent PTEs yet. Any failure
+    // rolls back cleanly leaving parent permissions and refcounts untouched.
+    uint32_t temp_pt_virt = 0xE0003000;
     for (int i = 0; i < 768; i++) {
         if (page_directory[i] & PAGE_PRESENT) {
             phys_addr_t new_pt_phys = pmm_alloc_frame();
-            new_dir[i] = new_pt_phys | (page_directory[i] & 0xFFF);
-            
-            uint32_t temp_pt_virt = 0xE0003000;
-            vmm_map(temp_pt_virt, new_pt_phys, PAGE_PRESENT | PAGE_WRITE);
+            if (!new_pt_phys) {
+                goto fail_rollback;
+            }
+            if (!vmm_map(temp_pt_virt, new_pt_phys, PAGE_PRESENT | PAGE_WRITE)) {
+                pmm_free_frame(new_pt_phys);
+                goto fail_rollback;
+            }
+
             uint32_t *new_pt = (uint32_t *)temp_pt_virt;
-            
+            memset(new_pt, 0, PAGE_SIZE);
+            new_dir[i] = new_pt_phys | (page_directory[i] & 0xFFF);
+
             uint32_t *src_pt = (uint32_t *)(0xFFC00000 + (i * 4096));
             for (int j = 0; j < 1024; j++) {
                 if (src_pt[j] & PAGE_PRESENT) {
-                    if (src_pt[j] & PAGE_WRITE) {
-                        src_pt[j] &= ~PAGE_WRITE;
-                        vmm_invalidate((i << 22) | (j << 12));
+                    phys_addr_t frame_phys = src_pt[j] & 0xFFFFF000;
+                    if (!pmm_ref_frame(frame_phys)) {
+                        vmm_unmap(temp_pt_virt);
+                        goto fail_rollback;
                     }
-                    new_pt[j] = src_pt[j];
-                    pmm_ref_frame(src_pt[j] & 0xFFFFF000);
-                } else {
-                    new_pt[j] = 0;
+                    new_pt[j] = src_pt[j] & ~PAGE_WRITE;
                 }
             }
             vmm_unmap(temp_pt_virt);
         }
     }
-    
+
+    // Pass 2 (Commit — infallible): mark shared writable parent PTEs read-only.
+    for (int i = 0; i < 768; i++) {
+        if (new_dir[i] & PAGE_PRESENT) {
+            uint32_t *src_pt = (uint32_t *)(0xFFC00000 + (i * 4096));
+            for (int j = 0; j < 1024; j++) {
+                if ((src_pt[j] & PAGE_PRESENT) && (src_pt[j] & PAGE_WRITE)) {
+                    src_pt[j] &= ~PAGE_WRITE;
+                    vmm_invalidate((i << 22) | (j << 12));
+                }
+            }
+        }
+    }
+
     vmm_unmap(temp_virt);
     return (uint32_t *)new_dir_phys;
+
+fail_rollback:
+    /* vmm_destroy_directory() reuses temp_virt/temp_pt_virt, so unmap first.
+     * Because new_pt was zeroed and new_pt[j] is written only after pmm_ref_frame()
+     * succeeds, destroying new_dir_phys releases exactly the refs, PTs, and PD
+     * acquired so far, while parent PTE permissions remain unmodified. */
+    vmm_unmap(temp_virt);
+    vmm_destroy_directory((uint32_t *)new_dir_phys);
+    return NULL;
 }
 
 void vmm_destroy_directory(uint32_t *phys_dir) {
     if (!phys_dir) return;
     
     uint32_t temp_virt = 0xE0002000;
-    vmm_map(temp_virt, (phys_addr_t)phys_dir, PAGE_PRESENT | PAGE_WRITE);
+    if (!vmm_map(temp_virt, (phys_addr_t)phys_dir, PAGE_PRESENT | PAGE_WRITE)) {
+        return;
+    }
     uint32_t *dir = (uint32_t *)temp_virt;
     
     for (int i = 0; i < 768; i++) {
@@ -445,7 +505,9 @@ void vmm_destroy_directory(uint32_t *phys_dir) {
             phys_addr_t pt_phys = dir[i] & 0xFFFFF000;
             
             uint32_t temp_pt_virt = 0xE0003000;
-            vmm_map(temp_pt_virt, pt_phys, PAGE_PRESENT | PAGE_WRITE);
+            if (!vmm_map(temp_pt_virt, pt_phys, PAGE_PRESENT | PAGE_WRITE)) {
+                continue;
+            }
             uint32_t *pt = (uint32_t *)temp_pt_virt;
             
             for (int j = 0; j < 1024; j++) {

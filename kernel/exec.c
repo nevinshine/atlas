@@ -68,7 +68,12 @@ static int elf_load_segments(file_t *f, Elf32_Ehdr *ehdr, address_space_t *as, v
             
             for (uint32_t j = 0; j < num_pages; j++) {
                 phys_addr_t paddr = pmm_alloc_frame();
-                vmm_map(page_aligned_vaddr + j * PAGE_SIZE, paddr, flags);
+                if (!paddr || !vmm_map(page_aligned_vaddr + j * PAGE_SIZE, paddr, flags)) {
+                    if (paddr) pmm_free_frame(paddr);
+                    log_error("exec_load: out of memory mapping segment");
+                    switch_address_space(NULL);
+                    return -1;
+                }
             }
             
             // Create vm_region_t for this segment
@@ -282,7 +287,14 @@ int exec_load(const char *path, exec_image_t *out_image, int argc, const char *a
     for (int i = 1; i <= 4; i++) {
         uint32_t stack_page_virt = as->stack_top - (i * PAGE_SIZE);
         phys_addr_t stack_phys = pmm_alloc_frame();
-        vmm_map(stack_page_virt, stack_phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+        if (!stack_phys || !vmm_map(stack_page_virt, stack_phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+            if (stack_phys) pmm_free_frame(stack_phys);
+            log_error("exec_load: out of memory mapping user stack");
+            switch_address_space(NULL);
+            address_space_destroy(as);
+            vfs_close(interp_f);
+            return -1;
+        }
     }
     
     // Create a VM region for the stack so that COW and page faults work
