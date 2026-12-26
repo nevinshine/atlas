@@ -1407,6 +1407,96 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
         #undef M23DA_EXPECT
     }
 
+    // M2.3d-b: Temporary mapping slot locking, cleanup, and IF-preservation tests
+    {
+        int m23db_pass = 0;
+        int m23db_fail = 0;
+
+        #define M23DB_EXPECT(name, expr, expected) do { \
+            bool _got = (expr); \
+            if (_got == (expected)) { \
+                m23db_pass++; \
+            } else { \
+                m23db_fail++; \
+                log_error("M2.3d-b FAIL: %s (got %d, expected %d)", name, _got, (int)(expected)); \
+            } \
+        } while (0)
+
+        static const uint32_t temp_slots[5] = {
+            0xE0000000, 0xE0001000, 0xE0002000, 0xE0003000, 0xE0004000
+        };
+        uint32_t baseline_free = pmm_get_free_frames();
+
+        /* Helper lambda-style read of current EFLAGS.IF */
+        uint32_t eflags_before;
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_before));
+        bool if_before = (eflags_before & 0x200) != 0;
+
+        /* 1. vmm_clone_directory() + vmm_destroy_directory() leave all 5 slots unmapped & IF intact */
+        uint32_t *cloned_k = vmm_clone_directory();
+        uint32_t eflags_after;
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_after));
+        M23DB_EXPECT("clone_dir_ok", cloned_k != NULL, true);
+        M23DB_EXPECT("clone_dir_preserves_if", ((eflags_after & 0x200) != 0) == if_before, true);
+        bool slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_clone_dir", slots_clean, true);
+
+        M23DB_EXPECT("sync_kernel_pdes_ok", vmm_sync_kernel_pdes((phys_addr_t)cloned_k), true);
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_after));
+        M23DB_EXPECT("sync_preserves_if", ((eflags_after & 0x200) != 0) == if_before, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_sync", slots_clean, true);
+
+        vmm_destroy_directory(cloned_k);
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_after));
+        M23DB_EXPECT("destroy_preserves_if", ((eflags_after & 0x200) != 0) == if_before, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_destroy", slots_clean, true);
+        M23DB_EXPECT("m23db_clone_dir_no_leak", pmm_get_free_frames() == baseline_free, true);
+
+        /* 2. Clone + destroy full user address space (exercises 0xE0002000 & 0xE0003000) */
+        phys_addr_t p400 = vmm_translate(0x400000) & 0xFFFFF000;
+        uint32_t rc_before = pmm_get_refcount(p400);
+        uint32_t *pt1 = (uint32_t *)(0xFFC00000 + 1 * PAGE_SIZE);
+        uint32_t saved_pte400 = pt1[0];
+        uint32_t *cloned_as = vmm_clone_address_space();
+        M23DB_EXPECT("clone_as_ok", cloned_as != NULL, true);
+        M23DB_EXPECT("clone_as_bumps_refcount", pmm_get_refcount(p400) == rc_before + 1, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_clone_as", slots_clean, true);
+        vmm_destroy_directory(cloned_as);
+        /* Restore parent 0x400000 PTE write bit (single owner again after test destroy) */
+        if ((saved_pte400 & PAGE_WRITE) && pmm_get_refcount(p400) == 1) {
+            vmm_protect(0x400000, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+        }
+        M23DB_EXPECT("destroy_as_restores_refcount", pmm_get_refcount(p400) == rc_before, true);
+        M23DB_EXPECT("m23db_clone_as_no_leak", pmm_get_free_frames() == baseline_free, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_destroy_as", slots_clean, true);
+
+        if (m23db_fail == 0) {
+            log_info("M2.3d-b Temp Slot Locking Tests: PASS (%d/%d)", m23db_pass, m23db_pass + m23db_fail);
+        } else {
+            log_error("M2.3d-b Temp Slot Locking Tests: FAIL (%d passed, %d failed)", m23db_pass, m23db_fail);
+        }
+        #undef M23DB_EXPECT
+    }
+
     // Continue running using Proc A's address space since it has the kernel mapped!
 
     log_info("Preparing to launch first user process...");

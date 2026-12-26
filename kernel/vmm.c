@@ -2,6 +2,7 @@
 #include "kernel/pmm.h"
 #include "kernel/interrupts.h"
 #include "kernel/log.h"
+#include "kernel/sync/spinlock.h"
 #include "lib/memory.h"
 #include "kernel/scheduler/thread.h"
 #include "kernel/scheduler/process.h"
@@ -13,9 +14,19 @@ static uint32_t *const page_tables = (uint32_t *)0xFFC00000;
 /* Canonical kernel page directory defined in kernel/boot.s (higher-half VA). */
 extern uint32_t boot_page_directory[1024];
 
-#define VMM_KERNEL_PDE_START 768
-#define VMM_KERNEL_PDE_END   1023 /* exclusive: PDE 1023 is each AS's recursive entry */
-#define VMM_TEMP_SYNC_SLOT   0xE0004000
+#define VMM_KERNEL_PDE_START    768
+#define VMM_KERNEL_PDE_END      1023 /* exclusive: PDE 1023 is each AS's recursive entry */
+
+/* All five global temporary mapping slots are serialized under vmm_temp_lock.
+ * Lock hierarchy: vmm_temp_lock -> pmm_lock. Never acquire vmm_temp_lock while
+ * holding pmm_lock, and never sleep/log while holding vmm_temp_lock. */
+#define VMM_TEMP_CLONE_DIR_SLOT 0xE0000000
+#define VMM_TEMP_COW_SLOT       0xE0001000
+#define VMM_TEMP_AS_DIR_SLOT    0xE0002000
+#define VMM_TEMP_AS_PT_SLOT     0xE0003000
+#define VMM_TEMP_SYNC_SLOT      0xE0004000
+
+static spinlock_t vmm_temp_lock = SPINLOCK_INIT;
 
 phys_addr_t vmm_get_current_cr3(void) {
     phys_addr_t cr3;
@@ -103,14 +114,17 @@ static void page_fault_handler(registers_t *regs) {
                                 panic("Out of memory during COW!");
                             }
                             
-                            // Temporarily map it to copy data
-                            uint32_t temp_virt = 0xE0001000;
-                            if (!vmm_map(temp_virt, new_paddr, PAGE_PRESENT | PAGE_WRITE)) {
+                            // Temporarily map it to copy data under vmm_temp_lock
+                            uint32_t irq_flags;
+                            spin_lock_irqsave(&vmm_temp_lock, &irq_flags);
+                            if (!vmm_map(VMM_TEMP_COW_SLOT, new_paddr, PAGE_PRESENT | PAGE_WRITE)) {
+                                spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
                                 pmm_free_frame(new_paddr);
                                 break;
                             }
-                            memcpy((void *)temp_virt, (void *)page_aligned, PAGE_SIZE);
-                            vmm_unmap(temp_virt);
+                            memcpy((void *)VMM_TEMP_COW_SLOT, (void *)page_aligned, PAGE_SIZE);
+                            vmm_unmap(VMM_TEMP_COW_SLOT);
+                            spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
                             
                             // Remap the original virtual address to the new frame, making it writable
                             if (!vmm_map(page_aligned, new_paddr, curr->flags)) {
@@ -408,93 +422,133 @@ bool vmm_check_user_access(uint32_t virt, size_t size, bool write) {
     return true;
 }
 
+/* Internal helper: caller MUST already hold vmm_temp_lock.
+ * Returns false without freeing phys_dir if a required temp slot cannot be
+ * mapped. Clears pt[j] and dir[i] immediately as frames/PTs are released so
+ * partial cleanup can never double-free on retry. */
+static bool vmm_destroy_directory_locked(uint32_t *phys_dir) {
+    if (!phys_dir) return true;
+
+    if (!vmm_map(VMM_TEMP_AS_DIR_SLOT, (phys_addr_t)phys_dir, PAGE_PRESENT | PAGE_WRITE)) {
+        return false;
+    }
+    uint32_t *dir = (uint32_t *)VMM_TEMP_AS_DIR_SLOT;
+
+    for (int i = 0; i < 768; i++) {
+        if (dir[i] & PAGE_PRESENT) {
+            phys_addr_t pt_phys = dir[i] & 0xFFFFF000;
+
+            if (!vmm_map(VMM_TEMP_AS_PT_SLOT, pt_phys, PAGE_PRESENT | PAGE_WRITE)) {
+                vmm_unmap(VMM_TEMP_AS_DIR_SLOT);
+                return false;
+            }
+            uint32_t *pt = (uint32_t *)VMM_TEMP_AS_PT_SLOT;
+
+            for (int j = 0; j < 1024; j++) {
+                if (pt[j] & PAGE_PRESENT) {
+                    pmm_free_frame(pt[j] & 0xFFFFF000);
+                    pt[j] = 0;
+                }
+            }
+            vmm_unmap(VMM_TEMP_AS_PT_SLOT);
+            pmm_free_frame(pt_phys);
+            dir[i] = 0;
+        }
+    }
+
+    vmm_unmap(VMM_TEMP_AS_DIR_SLOT);
+    pmm_free_frame((phys_addr_t)phys_dir);
+    return true;
+}
+
 uint32_t *vmm_clone_directory(void) {
     phys_addr_t new_dir_phys = pmm_alloc_frame();
     if (!new_dir_phys) return NULL;
-    
-    // We need to map this physical frame somewhere temporarily to copy into it.
-    // We can use a temporary mapping at the top of the kernel heap, or map it dynamically.
-    // For simplicity, we map it to 0xE0000000 temporarily.
-    uint32_t temp_virt = 0xE0000000;
-    if (!vmm_map(temp_virt, new_dir_phys, PAGE_PRESENT | PAGE_WRITE)) {
+
+    uint32_t irq_flags;
+    spin_lock_irqsave(&vmm_temp_lock, &irq_flags);
+    if (!vmm_map(VMM_TEMP_CLONE_DIR_SLOT, new_dir_phys, PAGE_PRESENT | PAGE_WRITE)) {
+        spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
         pmm_free_frame(new_dir_phys);
         return NULL;
     }
-    
-    uint32_t *new_dir = (uint32_t *)temp_virt;
-    memset(new_dir, 0, 4096);
-    
+
+    uint32_t *new_dir = (uint32_t *)VMM_TEMP_CLONE_DIR_SLOT;
+    memset(new_dir, 0, PAGE_SIZE);
+
     // Link canonical kernel page tables (768 to 1022)
     for (int i = VMM_KERNEL_PDE_START; i < VMM_KERNEL_PDE_END; i++) {
         new_dir[i] = boot_page_directory[i];
     }
-    
+
     // Recursive mapping for the new directory itself
     new_dir[1023] = new_dir_phys | PAGE_PRESENT | PAGE_WRITE;
-    
-    vmm_unmap(temp_virt);
-    
+
+    vmm_unmap(VMM_TEMP_CLONE_DIR_SLOT);
+    spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
+
     return (uint32_t *)new_dir_phys;
 }
 
 uint32_t *vmm_clone_address_space(void) {
     phys_addr_t new_dir_phys = pmm_alloc_frame();
     if (!new_dir_phys) return NULL;
-    
-    uint32_t temp_virt = 0xE0002000;
-    if (!vmm_map(temp_virt, new_dir_phys, PAGE_PRESENT | PAGE_WRITE)) {
+
+    uint32_t irq_flags;
+    spin_lock_irqsave(&vmm_temp_lock, &irq_flags);
+    if (!vmm_map(VMM_TEMP_AS_DIR_SLOT, new_dir_phys, PAGE_PRESENT | PAGE_WRITE)) {
+        spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
         pmm_free_frame(new_dir_phys);
         return NULL;
     }
-    uint32_t *new_dir = (uint32_t *)temp_virt;
-    memset(new_dir, 0, 4096);
-    
+    uint32_t *new_dir = (uint32_t *)VMM_TEMP_AS_DIR_SLOT;
+    memset(new_dir, 0, PAGE_SIZE);
+
     // Copy canonical kernel PDEs (768 to 1022)
     for (int i = VMM_KERNEL_PDE_START; i < VMM_KERNEL_PDE_END; i++) {
         new_dir[i] = boot_page_directory[i];
     }
-    
+
     // Recursive mapping
     new_dir[1023] = new_dir_phys | PAGE_PRESENT | PAGE_WRITE;
-    
+
     // Pass 1: Allocate child PTs, take frame references, and populate child PTEs
     // read-only for writable pages WITHOUT mutating parent PTEs yet. Any failure
     // rolls back cleanly leaving parent permissions and refcounts untouched.
-    uint32_t temp_pt_virt = 0xE0003000;
     for (int i = 0; i < 768; i++) {
         if (page_directory[i] & PAGE_PRESENT) {
             phys_addr_t new_pt_phys = pmm_alloc_frame();
             if (!new_pt_phys) {
                 goto fail_rollback;
             }
-            if (!vmm_map(temp_pt_virt, new_pt_phys, PAGE_PRESENT | PAGE_WRITE)) {
+            if (!vmm_map(VMM_TEMP_AS_PT_SLOT, new_pt_phys, PAGE_PRESENT | PAGE_WRITE)) {
                 pmm_free_frame(new_pt_phys);
                 goto fail_rollback;
             }
 
-            uint32_t *new_pt = (uint32_t *)temp_pt_virt;
+            uint32_t *new_pt = (uint32_t *)VMM_TEMP_AS_PT_SLOT;
             memset(new_pt, 0, PAGE_SIZE);
             new_dir[i] = new_pt_phys | (page_directory[i] & 0xFFF);
 
-            uint32_t *src_pt = (uint32_t *)(0xFFC00000 + (i * 4096));
+            uint32_t *src_pt = (uint32_t *)(0xFFC00000 + (i * PAGE_SIZE));
             for (int j = 0; j < 1024; j++) {
                 if (src_pt[j] & PAGE_PRESENT) {
                     phys_addr_t frame_phys = src_pt[j] & 0xFFFFF000;
                     if (!pmm_ref_frame(frame_phys)) {
-                        vmm_unmap(temp_pt_virt);
+                        vmm_unmap(VMM_TEMP_AS_PT_SLOT);
                         goto fail_rollback;
                     }
                     new_pt[j] = src_pt[j] & ~PAGE_WRITE;
                 }
             }
-            vmm_unmap(temp_pt_virt);
+            vmm_unmap(VMM_TEMP_AS_PT_SLOT);
         }
     }
 
     // Pass 2 (Commit — infallible): mark shared writable parent PTEs read-only.
     for (int i = 0; i < 768; i++) {
         if (new_dir[i] & PAGE_PRESENT) {
-            uint32_t *src_pt = (uint32_t *)(0xFFC00000 + (i * 4096));
+            uint32_t *src_pt = (uint32_t *)(0xFFC00000 + (i * PAGE_SIZE));
             for (int j = 0; j < 1024; j++) {
                 if ((src_pt[j] & PAGE_PRESENT) && (src_pt[j] & PAGE_WRITE)) {
                     src_pt[j] &= ~PAGE_WRITE;
@@ -504,50 +558,33 @@ uint32_t *vmm_clone_address_space(void) {
         }
     }
 
-    vmm_unmap(temp_virt);
+    vmm_unmap(VMM_TEMP_AS_DIR_SLOT);
+    spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
     return (uint32_t *)new_dir_phys;
 
 fail_rollback:
-    /* vmm_destroy_directory() reuses temp_virt/temp_pt_virt, so unmap first.
-     * Because new_pt was zeroed and new_pt[j] is written only after pmm_ref_frame()
-     * succeeds, destroying new_dir_phys releases exactly the refs, PTs, and PD
-     * acquired so far, while parent PTE permissions remain unmodified. */
-    vmm_unmap(temp_virt);
-    vmm_destroy_directory((uint32_t *)new_dir_phys);
+    /* Call unlocked helper while holding vmm_temp_lock to avoid recursion.
+     * Unmap VMM_TEMP_AS_DIR_SLOT first so vmm_destroy_directory_locked() starts
+     * with clean slots and releases exactly the refs, PTs, and PD acquired so far. */
+    vmm_unmap(VMM_TEMP_AS_DIR_SLOT);
+    bool destroyed = vmm_destroy_directory_locked((uint32_t *)new_dir_phys);
+    spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
+    if (!destroyed) {
+        panic("vmm_clone_address_space: temp slot mapping failed during rollback");
+    }
     return NULL;
 }
 
 void vmm_destroy_directory(uint32_t *phys_dir) {
     if (!phys_dir) return;
-    
-    uint32_t temp_virt = 0xE0002000;
-    if (!vmm_map(temp_virt, (phys_addr_t)phys_dir, PAGE_PRESENT | PAGE_WRITE)) {
-        return;
+
+    uint32_t irq_flags;
+    spin_lock_irqsave(&vmm_temp_lock, &irq_flags);
+    bool destroyed = vmm_destroy_directory_locked(phys_dir);
+    spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
+    if (!destroyed) {
+        panic("vmm_destroy_directory: temp slot mapping failed during destruction");
     }
-    uint32_t *dir = (uint32_t *)temp_virt;
-    
-    for (int i = 0; i < 768; i++) {
-        if (dir[i] & PAGE_PRESENT) {
-            phys_addr_t pt_phys = dir[i] & 0xFFFFF000;
-            
-            uint32_t temp_pt_virt = 0xE0003000;
-            if (!vmm_map(temp_pt_virt, pt_phys, PAGE_PRESENT | PAGE_WRITE)) {
-                continue;
-            }
-            uint32_t *pt = (uint32_t *)temp_pt_virt;
-            
-            for (int j = 0; j < 1024; j++) {
-                if (pt[j] & PAGE_PRESENT) {
-                    pmm_free_frame(pt[j] & 0xFFFFF000);
-                }
-            }
-            vmm_unmap(temp_pt_virt);
-            pmm_free_frame(pt_phys);
-        }
-    }
-    
-    vmm_unmap(temp_virt);
-    pmm_free_frame((phys_addr_t)phys_dir);
 }
 
 bool vmm_sync_kernel_pdes(phys_addr_t target_phys_dir) {
@@ -560,8 +597,10 @@ bool vmm_sync_kernel_pdes(phys_addr_t target_phys_dir) {
         return true;
     }
 
-    /* Map target directory using a dedicated slot (locked under vmm_temp_lock in M2.3d-b). */
+    uint32_t irq_flags;
+    spin_lock_irqsave(&vmm_temp_lock, &irq_flags);
     if (!vmm_map(VMM_TEMP_SYNC_SLOT, target_phys_dir, PAGE_PRESENT | PAGE_WRITE)) {
+        spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
         return false;
     }
 
@@ -575,6 +614,7 @@ bool vmm_sync_kernel_pdes(phys_addr_t target_phys_dir) {
     }
 
     vmm_unmap(VMM_TEMP_SYNC_SLOT);
+    spin_unlock_irqrestore(&vmm_temp_lock, irq_flags);
     return true;
 }
 
