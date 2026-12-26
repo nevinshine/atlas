@@ -3,6 +3,7 @@
 #include "kernel/heap.h"
 #include "kernel/log.h"
 #include "kernel/syscall.h"
+#include "kernel/interrupts.h"
 #include "kernel/list.h"
 #include "lib/string.h"
 #include "lib/memory.h"
@@ -84,12 +85,30 @@ extern void scheduler_enqueue(thread_t *thread);
 int thread_clone(registers_t *regs) {
     thread_t *curr = current_thread;
     if (!curr || !curr->process) return -1;
-    
+
+    /* Register in-flight clone op before allocating so exec/exit waits for us
+     * to publish or roll back cleanly instead of leaking new_thread. */
+    process_t *proc = curr->process;
+    if (!process_begin_clone_op(proc)) {
+        return -1;
+    }
+
     thread_t *new_thread = thread_create(curr->name, NULL, NULL);
-    if (!new_thread) return -1;
-    
-    new_thread->process = curr->process;
-    list_push_back(&curr->process->threads, new_thread);
+    if (!new_thread) {
+        process_end_clone_op(proc);
+        return -1;
+    }
+
+    uint32_t flags = irq_save();
+    if (process_is_tearing_down(proc)) {
+        irq_restore(flags);
+        thread_destroy(new_thread);
+        process_end_clone_op(proc);
+        return -1;
+    }
+    new_thread->process = proc;
+    list_push_back(&proc->threads, new_thread);
+    irq_restore(flags);
     
     uint32_t clone_flags = regs->ebx;
     uint32_t stack_ptr = regs->ecx;
@@ -119,8 +138,19 @@ int thread_clone(registers_t *regs) {
     *(--stack_top) = 0;
     
     new_thread->context.esp = (uint32_t)stack_top;
-    
+
+    flags = irq_save();
+    if (process_is_tearing_down(proc)) {
+        list_node_t *node = list_find(&proc->threads, new_thread);
+        if (node) list_remove(&proc->threads, node);
+        irq_restore(flags);
+        thread_destroy(new_thread);
+        process_end_clone_op(proc);
+        return -1;
+    }
     scheduler_enqueue(new_thread);
-    
+    irq_restore(flags);
+
+    process_end_clone_op(proc);
     return new_thread->pid;
 }

@@ -18,6 +18,8 @@ void register_syscall(uint32_t num, syscall_fn handler) {
     }
 }
 
+extern thread_t *current_thread;
+
 static void syscall_handler(registers_t *regs) {
     if (regs->eax >= 256 || syscall_table[regs->eax] == NULL) {
         log_error("Invalid syscall: %d", regs->eax);
@@ -25,8 +27,19 @@ static void syscall_handler(registers_t *regs) {
         return;
     }
     
+    thread_t *t = current_thread;
+    process_t *proc = (t && t->process) ? t->process : NULL;
+    if (proc) {
+        process_begin_kernel_op(proc, t);
+    }
+
     // Dispatch to the correct handler
     regs->eax = syscall_table[regs->eax](regs);
+
+    /* Safe point on syscall exit: cooperatively terminate if exec/exit requested it. */
+    if (proc) {
+        process_end_kernel_op_and_exit_if_killed(proc, t);
+    }
 }
 
 // ---------------------------------------------------------
@@ -36,8 +49,6 @@ static void syscall_handler(registers_t *regs) {
 #include "kernel/scheduler/thread.h"
 #include "lib/string.h"
 #include "lib/memory.h"
-
-extern thread_t *current_thread;
 
 static int sys_exit(registers_t *regs) {
     int status = (int)regs->ebx;
@@ -147,46 +158,92 @@ static int sys_execve(registers_t *regs) {
         return -1;
     }
     
-    exec_image_t image;
-    log_info("sys_execve: loading %s (argc=%d, envc=%d)", kpath, argc, envc);
-    
-    if (exec_load(kpath, &image, argc, kargv, envc, kenvp) != 0) {
-        log_error("sys_execve: exec_load failed for %s", kpath);
+    process_t *proc = current_thread->process;
+
+    /* Claim process-level exec ownership BEFORE exec_load() so concurrent execs
+     * are serialized, forks/clones are blocked, and sibling exits are deferred
+     * instead of killing exec_owner and leaking its staging address space. */
+    if (!process_begin_exec(proc, current_thread)) {
         free_string_array(kargv, argc);
         free_string_array(kenvp, envc);
         return -1;
     }
-    
+
+    exec_image_t image;
+    log_info("sys_execve: loading %s (argc=%d, envc=%d)", kpath, argc, envc);
+
+    if (exec_load(kpath, &image, argc, kargv, envc, kenvp) != 0) {
+        log_error("sys_execve: exec_load failed for %s", kpath);
+        free_string_array(kargv, argc);
+        free_string_array(kenvp, envc);
+        process_abort_exec(proc, current_thread);
+        return -1;
+    }
+
     // Free the copied strings now that exec_load has constructed the new stack
     free_string_array(kargv, argc);
     free_string_array(kenvp, envc);
-    
-    process_t *proc = current_thread->process;
-    proc->generation++;
-    
-    // Clean up old resources... (Atomic commit point)
-    if (proc->address_space) {
-        address_space_destroy(proc->address_space);
+
+    /* Wait until any sibling mid-fork/clone/syscall finishes unwinding safely
+     * before switching address spaces or retiring sibling threads. */
+    process_drain_siblings(proc, current_thread);
+
+    /* Atomic exec commit: honor any deferred sibling exit first, otherwise
+     * switch CR3 (aborting cleanly if switch fails), install the new image
+     * with owner set on every node, and release the old image. */
+    uint32_t flags = irq_save();
+    if (proc->state != PROCESS_EXECING || proc->exec_owner != current_thread) {
+        irq_restore(flags);
+        vm_regions_destroy(image.regions);
+        address_space_destroy(image.space);
+        return -1;
     }
-    
-    vm_region_t *curr = proc->vm_regions;
-    while (curr) {
-        vm_region_t *next = curr->next;
-        kfree(curr);
-        curr = next;
+    if (proc->exit_requested) {
+        int status = proc->pending_exit_status;
+        proc->exit_requested = false;
+        proc->pending_exit_status = 0;
+        proc->exit_status = status;
+        proc->state = PROCESS_EXITING; /* Never expose PROCESS_RUNNING during deferred exit */
+        irq_restore(flags);
+        vm_regions_destroy(image.regions);
+        address_space_destroy(image.space);
+        process_exit(status);
+        return -1;
     }
+
+    if (!vmm_switch_directory(image.space->page_directory)) {
+        irq_restore(flags);
+        vm_regions_destroy(image.regions);
+        address_space_destroy(image.space);
+        process_abort_exec(proc, current_thread);
+        return -1;
+    }
+
+    process_request_stop_siblings_locked(proc, current_thread);
+
+    address_space_t *old_as = proc->address_space;
+    vm_region_t *old_regions = proc->vm_regions;
+
+    vm_regions_set_owner(image.regions, proc);
     proc->vm_regions = image.regions;
-    if (proc->vm_regions) {
-        proc->vm_regions->owner = proc;
-    }
-    
     proc->address_space = image.space;
-    switch_address_space(proc->address_space);
-    
+    proc->generation++;
+    current_thread->active_as_override = NULL;
+    proc->exec_owner = NULL;
+    proc->exit_requested = false;
+    proc->pending_exit_status = 0;
+    proc->state = PROCESS_RUNNING;
+    irq_restore(flags);
+
+    vm_regions_destroy(old_regions);
+    if (old_as) {
+        address_space_destroy(old_as);
+    }
+
     // Set up return frame to seamlessly transition to new program
     regs->eip = (uint32_t)image.entry;
     regs->useresp = (uint32_t)image.user_stack;
-    
+
     return 0;
 }
 static int sys_open(registers_t *regs) {
@@ -474,6 +531,9 @@ static int sys_mmap(registers_t *regs) {
                     if (left) {
                         *left = *curr;
                         left->end = i_start;
+                        if (left->file) {
+                            left->file->refcount++;
+                        }
                         left->next = new_regions;
                         new_regions = left;
                     }
@@ -485,6 +545,7 @@ static int sys_mmap(registers_t *regs) {
                         right->start = i_end;
                         if (right->file) {
                             right->offset += (i_end - curr->start);
+                            right->file->refcount++;
                         }
                         right->next = new_regions;
                         new_regions = right;
@@ -503,9 +564,9 @@ static int sys_mmap(registers_t *regs) {
                 *prev = curr->next;
                 curr = curr->next;
                 
-                // If it had a file, decrement refcount
+                // If it had a file, release its owned VFS reference properly
                 if (to_free->file) {
-                    to_free->file->refcount--;
+                    vfs_close(to_free->file);
                 }
                 kfree(to_free);
                 continue;
@@ -596,6 +657,9 @@ static int sys_mprotect(registers_t *regs) {
                 if (left) {
                     *left = *curr; // Copy all properties including file mappings
                     left->end = i_start;
+                    if (left->file) {
+                        left->file->refcount++;
+                    }
                     left->next = new_regions;
                     new_regions = left;
                 }
@@ -607,6 +671,7 @@ static int sys_mprotect(registers_t *regs) {
                     right->start = i_end;
                     if (right->file) {
                         right->offset += (i_end - curr->start); // Adjust offset if file-backed
+                        right->file->refcount++;
                     }
                     right->next = new_regions;
                     new_regions = right;
@@ -686,8 +751,13 @@ static int sys_clone(registers_t *regs) {
 }
 
 static int sys_thread_exit(registers_t *regs) {
-    // For now, thread_destroy doesn't reap, but we must stop running
+    (void)regs;
     extern void scheduler_exit_current(void);
+    if (current_thread && current_thread->process) {
+        uint32_t flags = irq_save();
+        process_retire_current_locked(current_thread->process, current_thread);
+        irq_restore(flags);
+    }
     scheduler_exit_current();
     return 0;
 }

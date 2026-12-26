@@ -24,6 +24,7 @@ void scheduler_make_ready(thread_t *thread);
 void scheduler_sleep_ticks(uint32_t ticks);
 void scheduler_sleep_ms(uint32_t ms);
 void scheduler_sleep_init(void);
+void scheduler_sleep_remove(thread_t *thread);
 void scheduler_wake_sleeping(void);
 
 #endif

@@ -22,7 +22,9 @@
 #include "kernel/fs/ext2.h"
 #include "kernel/fs/ramfs.h"
 #include "kernel/fs/devfs.h"
+#include "kernel/fs/pipe.h"
 #include "kernel/net/net.h"
+#include "kernel/net/socket.h"
 #include "kernel/net/dummy_nic.h"
 #include "kernel/net/ethernet.h"
 #include "kernel/net/arp.h"
@@ -55,6 +57,115 @@
 static process_t *user_proc;
 static exec_image_t user_image;
 
+static void m23dd_pipe_waker_write(void *arg) {
+    file_t *wf = (file_t *)arg;
+    scheduler_sleep_ms(20);
+    vfs_write(wf, "hello", 5);
+}
+
+static void m23dd_pipe_waker_read(void *arg) {
+    file_t *rf = (file_t *)arg;
+    char tmp[4];
+    scheduler_sleep_ms(20);
+    vfs_read(rf, tmp, 4);
+}
+
+static volatile bool m23dd_texit_entered = false;
+static volatile bool m23dd_texit_after_syscall = false;
+
+static void m23dd_texit_live_entry(void *arg) {
+    (void)arg;
+    m23dd_texit_entered = true;
+    /* Real Ring-0 int $0x80 -> syscall_handler -> sys_thread_exit (num 17). */
+    __asm__ volatile("mov $17, %%eax; int $0x80" : : : "eax", "memory");
+    m23dd_texit_after_syscall = true;
+}
+
+static void m23dd_live_verify_thread(void *arg) {
+    (void)arg;
+    int pass = 0;
+    int fail = 0;
+    #define LIVE_EXPECT(name, expr, expected) do { \
+        bool _g = (expr); \
+        if (_g == (expected)) { pass++; } \
+        else { fail++; log_error("M2.3d-d Live FAIL: %s (got %d, expected %d)", name, _g, (int)(expected)); } \
+    } while (0)
+
+    uint32_t ef = 0;
+    __asm__ volatile("pushf; pop %0" : "=r"(ef));
+    LIVE_EXPECT("live_starts_with_if_enabled", (ef & 0x200) != 0, true);
+
+    /* 1. Ordinary wakeup: pipe_vfs_read() with IF=1 */
+    file_t *pr = NULL, *pw = NULL;
+    LIVE_EXPECT("live_pipe_create", pipe_create(&pr, &pw) == 0 && pr && pw, true);
+    if (pr && pw) {
+        pipe_t *p = (pipe_t *)pr->node->device;
+        thread_t *ww = thread_create("m23dd_pw_w", m23dd_pipe_waker_write, pw);
+        LIVE_EXPECT("live_pw_w_alloc", ww != NULL, true);
+        if (ww) {
+            scheduler_enqueue(ww);
+            char rbuf[6] = {0};
+            int n = vfs_read(pr, rbuf, 5);
+            __asm__ volatile("pushf; pop %0" : "=r"(ef));
+            LIVE_EXPECT("pipe_read_wake_returns_5", n == 5, true);
+            LIVE_EXPECT("pipe_read_wake_data_ok", strcmp(rbuf, "hello") == 0, true);
+            LIVE_EXPECT("pipe_read_wake_unlocks", p->lock.lock == 0, true);
+            LIVE_EXPECT("pipe_read_wake_clears_blocked_wq", current_thread->blocked_wq == NULL, true);
+            LIVE_EXPECT("pipe_read_wake_restores_if", (ef & 0x200) != 0, true);
+        }
+
+        /* 2. Ordinary wakeup: pipe_vfs_write() on full pipe with IF=1 */
+        p->head = PIPE_BUF_SIZE;
+        p->tail = 0;
+        thread_t *wr = thread_create("m23dd_pw_r", m23dd_pipe_waker_read, pr);
+        LIVE_EXPECT("live_pw_r_alloc", wr != NULL, true);
+        if (wr) {
+            scheduler_enqueue(wr);
+            int n = vfs_write(pw, "ABCD", 4);
+            __asm__ volatile("pushf; pop %0" : "=r"(ef));
+            LIVE_EXPECT("pipe_write_wake_returns_4", n == 4, true);
+            LIVE_EXPECT("pipe_write_wake_unlocks", p->lock.lock == 0, true);
+            LIVE_EXPECT("pipe_write_wake_clears_blocked_wq", current_thread->blocked_wq == NULL, true);
+            LIVE_EXPECT("pipe_write_wake_restores_if", (ef & 0x200) != 0, true);
+        }
+        scheduler_sleep_ms(30); /* let waker threads exit cleanly before closing pipe */
+        vfs_close(pr);
+        vfs_close(pw);
+    }
+
+    /* 3. Real sys_thread_exit() syscall-path regression */
+    process_t *tp = process_create("m23dd_texit_live");
+    thread_t *tt = thread_create("m23dd_texit_live_t", m23dd_texit_live_entry, NULL);
+    LIVE_EXPECT("live_texit_alloc", tp && tt, true);
+    if (tp && tt) {
+        tp->state = PROCESS_RUNNING;
+        tt->process = tp;
+        list_push_back(&tp->threads, tt);
+        uint32_t ret_before = process_get_retired_thread_count();
+        m23dd_texit_entered = false;
+        m23dd_texit_after_syscall = false;
+        scheduler_enqueue(tt);
+        scheduler_sleep_ms(50);
+        LIVE_EXPECT("live_texit_entered", m23dd_texit_entered, true);
+        LIVE_EXPECT("live_texit_never_returned", m23dd_texit_after_syscall == false, true);
+        LIVE_EXPECT("live_texit_terminated", tt->state == THREAD_TERMINATED, true);
+        LIVE_EXPECT("live_texit_kernel_depth_zero", tt->kernel_depth == 0, true);
+        LIVE_EXPECT("live_texit_ops_zero", tp->active_kernel_ops == 0, true);
+        LIVE_EXPECT("live_texit_detached", tp->threads.count == 0, true);
+        LIVE_EXPECT("live_texit_retired_tracked", process_get_retired_thread_count() >= ret_before + 1, true);
+        address_space_destroy(tp->address_space);
+        tp->address_space = NULL;
+        process_destroy(tp);
+    }
+
+    if (fail == 0) {
+        log_info("M2.3d-d Live Waitqueue/Thread-Exit Tests: PASS (%d/%d)", pass, pass + fail);
+    } else {
+        log_error("M2.3d-d Live Waitqueue/Thread-Exit Tests: FAIL (%d passed, %d failed)", pass, fail);
+    }
+    #undef LIVE_EXPECT
+}
+
 static void user_init_thread(void *arg) {
     (void)arg;
     log_info("Jumping to user mode...");
@@ -67,6 +178,15 @@ static void test_18g_injector(void *arg) {
     
     // Wait for userspace socktest to bind and block on recvfrom
     scheduler_sleep_ms(500);
+    {
+        phys_addr_t kdir_phys = VIRT_TO_PHYS(vmm_get_kernel_directory()) & 0xFFFFF000;
+        phys_addr_t cur_cr3 = vmm_get_current_cr3() & 0xFFFFF000;
+        if (cur_cr3 == kdir_phys) {
+            log_info("M2.3d-d Live Kernel-Thread CR3 Check: PASS (cr3=0x%x)", cur_cr3);
+        } else {
+            log_error("M2.3d-d Live Kernel-Thread CR3 Check: FAIL (cr3=0x%x, expected=0x%x)", cur_cr3, kdir_phys);
+        }
+    }
     log_info("18G Injector: Waking up to inject packet...");
     
     uint8_t rx_frame[128];
@@ -1625,7 +1745,635 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
     // Inject Aether into RAMFS
     ramfs_add_dir("/lib");
     ramfs_add_file("/lib/aether", aether_bin, aether_bin_len);
-    
+
+    // M2.3d-d: Process/exec lifecycle, sibling termination, and file-backed region tests
+    {
+        int m23dd_pass = 0;
+        int m23dd_fail = 0;
+
+        #define M23DD_EXPECT(name, expr, expected) do {             bool _got = (expr);             if (_got == (expected)) {                 m23dd_pass++;             } else {                 m23dd_fail++;                 log_error("M2.3d-d FAIL: %s (got %d, expected %d)", name, _got, (int)(expected));             }         } while (0)
+
+        extern void scheduler_sleep_remove(thread_t *thread);
+        extern void futex_remove_thread(thread_t *thread);
+
+        uint32_t exec_baseline_free = pmm_get_free_frames();
+        phys_addr_t kdir_phys = VIRT_TO_PHYS(vmm_get_kernel_directory()) & 0xFFFFF000;
+        /* Align idle/kernel_main CR3 with switch_thread()'s kernel-thread invariant
+         * so timer preemptions into mtx_test_1/2 never shift CR3 mid-test. */
+        vmm_switch_directory((uint32_t *)kdir_phys);
+        phys_addr_t orig_cr3 = vmm_get_current_cr3() & 0xFFFFF000;
+
+        /* 1. process_is_tearing_down() state contract */
+        process_t *life_proc = process_create("m23dd_life");
+        M23DD_EXPECT("life_proc_created", life_proc != NULL, true);
+        if (life_proc) {
+            life_proc->state = PROCESS_RUNNING;
+            M23DD_EXPECT("running_not_tearing_down", process_is_tearing_down(life_proc), false);
+            life_proc->state = PROCESS_EXECING;
+            M23DD_EXPECT("execing_is_tearing_down", process_is_tearing_down(life_proc), true);
+            life_proc->state = PROCESS_EXITING;
+            M23DD_EXPECT("exiting_is_tearing_down", process_is_tearing_down(life_proc), true);
+            life_proc->state = PROCESS_ZOMBIE;
+            M23DD_EXPECT("zombie_is_tearing_down", process_is_tearing_down(life_proc), true);
+            life_proc->state = PROCESS_DESTROYED;
+            M23DD_EXPECT("destroyed_is_tearing_down", process_is_tearing_down(life_proc), true);
+            life_proc->state = PROCESS_RUNNING;
+
+            /* 2. Sibling termination: ready, sleeping, futex-style, and generic waitqueue */
+            thread_t *keep_t = thread_create("m23dd_keep", NULL, NULL);
+            thread_t *ready_sib = thread_create("m23dd_ready", NULL, NULL);
+            thread_t *sleep_sib = thread_create("m23dd_sleep", NULL, NULL);
+            thread_t *wq_sib = thread_create("m23dd_wq", NULL, NULL);
+            thread_t *live_waiter = thread_create("m23dd_live", NULL, NULL);
+
+            if (keep_t && ready_sib && sleep_sib && wq_sib && live_waiter) {
+                keep_t->process = life_proc;
+                ready_sib->process = life_proc;
+                sleep_sib->process = life_proc;
+                wq_sib->process = life_proc;
+
+                list_push_back(&life_proc->threads, keep_t);
+                list_push_back(&life_proc->threads, ready_sib);
+                list_push_back(&life_proc->threads, sleep_sib);
+                list_push_back(&life_proc->threads, wq_sib);
+
+                /* Put ready_sib on ready queue */
+                scheduler_enqueue(ready_sib);
+                /* Put wq_sib at the head of a generic waitqueue, followed by live_waiter */
+                wait_queue_t test_wq;
+                waitqueue_init(&test_wq);
+                wq_sib->state = THREAD_BLOCKED;
+                live_waiter->state = THREAD_BLOCKED;
+                list_push_back(&test_wq.list, wq_sib);
+                list_push_back(&test_wq.list, live_waiter);
+
+                /* 2a. Exec transaction serialization & wrong-owner abort guard */
+                M23DD_EXPECT("begin_exec_owner_ok", process_begin_exec(life_proc, keep_t), true);
+                M23DD_EXPECT("concurrent_exec_rejected", process_begin_exec(life_proc, ready_sib), false);
+                M23DD_EXPECT("exec_state_active", life_proc->state == PROCESS_EXECING && life_proc->exec_owner == keep_t, true);
+                process_abort_exec(life_proc, ready_sib); /* wrong owner must be ignored */
+                M23DD_EXPECT("wrong_owner_abort_ignored", life_proc->state == PROCESS_EXECING && life_proc->exec_owner == keep_t, true);
+                M23DD_EXPECT("fork_blocked_during_exec", process_is_tearing_down(life_proc), true);
+                process_abort_exec(life_proc, keep_t);
+                M23DD_EXPECT("abort_exec_restores_running", life_proc->state == PROCESS_RUNNING && life_proc->exec_owner == NULL, true);
+
+                /* 2b. Terminate siblings (sleep_sib / ready_sib / wq_sib) and verify retired tracking */
+                uint32_t retired_before = process_get_retired_thread_count();
+                uint32_t iflags = irq_save();
+                process_terminate_other_threads_locked(life_proc, keep_t);
+                irq_restore(iflags);
+                M23DD_EXPECT("retired_count_tracks_3_sibs", process_get_retired_thread_count() == retired_before + 3, true);
+
+                M23DD_EXPECT("keep_thread_kept_alive", keep_t->state != THREAD_TERMINATED, true);
+                M23DD_EXPECT("ready_sib_terminated", ready_sib->state == THREAD_TERMINATED, true);
+                M23DD_EXPECT("sleep_sib_terminated", sleep_sib->state == THREAD_TERMINATED, true);
+                M23DD_EXPECT("wq_sib_terminated", wq_sib->state == THREAD_TERMINATED, true);
+                M23DD_EXPECT("only_keep_left_in_proc_threads", life_proc->threads.count == 1, true);
+
+                /* Attempt resurrection via enqueue / make_ready / sleep wakeup / futex / waitqueue */
+                scheduler_enqueue(ready_sib);
+                scheduler_make_ready(sleep_sib);
+                scheduler_wake_sleeping();
+                futex_remove_thread(sleep_sib);
+                M23DD_EXPECT("ready_sib_not_resurrected", ready_sib->state == THREAD_TERMINATED, true);
+                M23DD_EXPECT("sleep_sib_not_resurrected", sleep_sib->state == THREAD_TERMINATED, true);
+
+                waitqueue_wake_one(&test_wq);
+                M23DD_EXPECT("wq_sib_not_resurrected", wq_sib->state == THREAD_TERMINATED, true);
+                M23DD_EXPECT("live_waiter_woken_past_dead_sib", live_waiter->state == THREAD_READY, true);
+                scheduler_dequeue(live_waiter);
+                /* Clean up non-terminated test threads cleanly (terminated siblings stay retained). */
+                list_node_t *knode = list_find(&life_proc->threads, keep_t);
+                if (knode) list_remove(&life_proc->threads, knode);
+                thread_destroy(keep_t);
+                thread_destroy(live_waiter);
+            } else {
+                M23DD_EXPECT("sib_threads_allocated", false, true);
+            }
+
+            /* 3. Kernel-thread CR3 hygiene & checked CR3 switching API */
+            M23DD_EXPECT("kernel_pd_valid", kdir_phys != 0 && (kdir_phys & 0xFFF) == 0, true);
+            M23DD_EXPECT("switch_null_pd_rejected", vmm_switch_directory(NULL), false);
+            M23DD_EXPECT("switch_unaligned_pd_rejected", vmm_switch_directory((uint32_t *)(orig_cr3 | 0x123)), false);
+            M23DD_EXPECT("switch_null_as_rejected", switch_address_space(NULL), false);
+            M23DD_EXPECT("cr3_unchanged_after_bad_switches", (vmm_get_current_cr3() & 0xFFFFF000) == orig_cr3, true);
+
+            /* Measure exec/AS frame accounting after test-thread heap expansion. */
+            exec_baseline_free = pmm_get_free_frames();
+
+            /* 3b. Verify process_fork() rejects a tearing-down parent without leaking */
+            {
+                uint32_t fork_free_before = pmm_get_free_frames();
+                uint32_t fflags = irq_save();
+                process_t *saved_proc = current_thread->process;
+                life_proc->state = PROCESS_EXECING;
+                current_thread->process = life_proc;
+                registers_t dummy_regs = {0};
+                int fork_rc = process_fork(&dummy_regs);
+                current_thread->process = saved_proc;
+                life_proc->state = PROCESS_RUNNING;
+                irq_restore(fflags);
+                M23DD_EXPECT("fork_rejected_during_exec_state", fork_rc == -1, true);
+                M23DD_EXPECT("fork_reject_no_frame_leak", pmm_get_free_frames() == fork_free_before, true);
+            }
+
+            /* 4. Failed exec_load preserves CR3, active_as_override, and PMM free frames */
+            exec_image_t bad_img = {0};
+            const char *bad_argv[] = {"/bin/does_not_exist", NULL};
+            const char *bad_envp[] = {NULL};
+            uint32_t before_bad_exec = pmm_get_free_frames();
+            int bad_rc = exec_load("/bin/does_not_exist", &bad_img, 1, bad_argv, 0, bad_envp);
+            M23DD_EXPECT("failed_exec_returns_err", bad_rc != 0, true);
+            M23DD_EXPECT("failed_exec_preserves_cr3", (vmm_get_current_cr3() & 0xFFFFF000) == orig_cr3, true);
+            M23DD_EXPECT("failed_exec_clears_override", current_thread->active_as_override == NULL, true);
+            M23DD_EXPECT("failed_exec_no_frame_leak", pmm_get_free_frames() == before_bad_exec, true);
+
+            /* 5. Successful exec_load restores original CR3, clears override, sets all owners, and frees cleanly */
+            exec_image_t ok_img = {0};
+            const char *ok_argv[] = {"/bin/socktest", NULL};
+            const char *ok_envp[] = {"AETHER_LOG=1", NULL};
+
+            int ok_rc = exec_load("/bin/socktest", &ok_img, 1, ok_argv, 1, ok_envp);
+            M23DD_EXPECT("ok_exec_succeeds", ok_rc == 0, true);
+            M23DD_EXPECT("ok_exec_restores_cr3", (vmm_get_current_cr3() & 0xFFFFF000) == orig_cr3, true);
+            M23DD_EXPECT("ok_exec_clears_override", current_thread->active_as_override == NULL, true);
+            if (ok_rc == 0) {
+                vm_regions_set_owner(ok_img.regions, life_proc);
+                int reg_count = 0;
+                bool all_owned = true;
+                for (vm_region_t *r = ok_img.regions; r; r = r->next) {
+                    reg_count++;
+                    if (r->owner != life_proc) all_owned = false;
+                }
+                M23DD_EXPECT("ok_exec_multi_region", reg_count >= 2, true);
+                M23DD_EXPECT("ok_exec_all_regions_owned", all_owned, true);
+
+                /* Simulate atomic exec swap: install new AS, switch, destroy old AS */
+                address_space_t *prev_as = life_proc->address_space;
+                vm_region_t *prev_regions = life_proc->vm_regions;
+                life_proc->address_space = ok_img.space;
+                life_proc->vm_regions = ok_img.regions;
+                vmm_switch_directory(ok_img.space->page_directory);
+                vm_regions_destroy(prev_regions);
+                bool prev_destroyed = vmm_destroy_directory(prev_as->page_directory);
+                prev_as->page_directory = NULL;
+                kfree(prev_as);
+                M23DD_EXPECT("atomic_swap_destroys_old_as", prev_destroyed, true);
+
+                /* Restore orig_cr3 and tear down life_proc's active AS cleanly */
+                vm_region_t *cur_regions = life_proc->vm_regions;
+                life_proc->vm_regions = NULL;
+                address_space_t *cur_as = life_proc->address_space;
+                life_proc->address_space = NULL;
+                vmm_switch_directory((uint32_t *)orig_cr3);
+                vm_regions_destroy(cur_regions);
+                address_space_destroy(cur_as);
+            }
+            uint32_t after_ok_free = pmm_get_free_frames();
+            if (after_ok_free != exec_baseline_free + 1) {
+                log_error("M2.3d-d DEBUG: after_ok_free=%u expected=%u (exec_baseline=%u)",
+                          after_ok_free, exec_baseline_free + 1, exec_baseline_free);
+            }
+            M23DD_EXPECT("ok_exec_swap_no_frame_leak", after_ok_free == exec_baseline_free + 1, true);
+
+            /* 5b. Deferred sibling-exit transaction: load succeeds AND load fails */
+            {
+                uint32_t def_baseline = pmm_get_free_frames();
+                address_space_t *saved_life_as = life_proc->address_space;
+                vm_region_t *saved_life_regs = life_proc->vm_regions;
+                thread_t *tx_owner = thread_create("m23dd_tx_owner", NULL, NULL);
+                M23DD_EXPECT("def_tx_owner_alloc", tx_owner != NULL, true);
+                if (tx_owner) {
+                    /* Path A: sibling requests exit while exec_load succeeds -> discard new image & take exit */
+                    M23DD_EXPECT("def_ok_begin_exec", process_begin_exec(life_proc, tx_owner), true);
+                    life_proc->exit_requested = true;
+                    life_proc->pending_exit_status = 42;
+                    exec_image_t def_ok_img = {0};
+                    int def_ok_rc = exec_load("/bin/socktest", &def_ok_img, 1, ok_argv, 1, ok_envp);
+                    M23DD_EXPECT("def_ok_load_succeeds", def_ok_rc == 0, true);
+                    M23DD_EXPECT("def_ok_cr3_preserved", (vmm_get_current_cr3() & 0xFFFFF000) == orig_cr3, true);
+                    M23DD_EXPECT("def_ok_override_cleared", current_thread->active_as_override == NULL, true);
+                    int def_status = -1;
+                    bool def_took_exit = process_abort_exec_take_exit(life_proc, tx_owner, &def_status);
+                    M23DD_EXPECT("def_ok_took_deferred_exit", def_took_exit && def_status == 42, true);
+                    M23DD_EXPECT("def_ok_stays_exiting_with_owner",
+                                 life_proc->state == PROCESS_EXITING &&
+                                 life_proc->exec_owner == tx_owner &&
+                                 life_proc->exit_status == 42 &&
+                                 !life_proc->exit_requested, true);
+                    M23DD_EXPECT("def_ok_blocks_new_fork_during_handoff",
+                                 process_begin_fork_op(life_proc) == false, true);
+                    M23DD_EXPECT("def_ok_blocks_new_clone_during_handoff",
+                                 process_begin_clone_op(life_proc) == false, true);
+                    if (def_ok_rc == 0) {
+                        vm_regions_destroy(def_ok_img.regions);
+                        address_space_destroy(def_ok_img.space);
+                    }
+                    M23DD_EXPECT("def_ok_no_frame_leak", pmm_get_free_frames() == def_baseline, true);
+                    M23DD_EXPECT("def_ok_orig_image_intact",
+                                 life_proc->address_space == saved_life_as &&
+                                 life_proc->vm_regions == saved_life_regs, true);
+
+                    /* Reset test process to RUNNING to test Path B */
+                    life_proc->exec_owner = NULL;
+                    life_proc->state = PROCESS_RUNNING;
+
+                    /* Path B: sibling requests exit while exec_load fails -> orig image intact & take exit */
+                    M23DD_EXPECT("def_fail_begin_exec", process_begin_exec(life_proc, tx_owner), true);
+                    life_proc->exit_requested = true;
+                    life_proc->pending_exit_status = 77;
+                    exec_image_t def_fail_img = {0};
+                    int def_fail_rc = exec_load("/bin/does_not_exist", &def_fail_img, 1, bad_argv, 0, bad_envp);
+                    M23DD_EXPECT("def_fail_load_errors", def_fail_rc != 0, true);
+                    def_status = -1;
+                    def_took_exit = process_abort_exec_take_exit(life_proc, tx_owner, &def_status);
+                    M23DD_EXPECT("def_fail_took_deferred_exit", def_took_exit && def_status == 77, true);
+                    M23DD_EXPECT("def_fail_stays_exiting_with_owner",
+                                 life_proc->state == PROCESS_EXITING &&
+                                 life_proc->exec_owner == tx_owner &&
+                                 life_proc->exit_status == 77 &&
+                                 !life_proc->exit_requested, true);
+                    M23DD_EXPECT("def_fail_blocks_new_fork_during_handoff",
+                                 process_begin_fork_op(life_proc) == false, true);
+                    M23DD_EXPECT("def_fail_orig_image_intact",
+                                 life_proc->address_space == saved_life_as &&
+                                 life_proc->vm_regions == saved_life_regs, true);
+                    M23DD_EXPECT("def_fail_no_frame_leak", pmm_get_free_frames() == def_baseline, true);
+
+                    /* Reset test process for subsequent test sections */
+                    life_proc->exec_owner = NULL;
+                    life_proc->state = PROCESS_RUNNING;
+                    thread_destroy(tx_owner);
+                }
+            }
+
+            /* 5c. Deterministic in-flight fork/clone + safe-point sibling termination tests */
+            {
+                thread_t *exec_t = thread_create("m23dd_exec_t", NULL, NULL);
+                thread_t *fork_sib = thread_create("m23dd_fork_sib", NULL, NULL);
+                thread_t *clone_sib = thread_create("m23dd_clone_sib", NULL, NULL);
+                M23DD_EXPECT("inflight_threads_alloc", exec_t && fork_sib && clone_sib, true);
+                if (exec_t && fork_sib && clone_sib) {
+                    exec_t->process = life_proc;
+                    fork_sib->process = life_proc;
+                    clone_sib->process = life_proc;
+                    list_push_back(&life_proc->threads, exec_t);
+                    list_push_back(&life_proc->threads, fork_sib);
+
+                    /* --- In-flight fork interleaved with exec --- */
+                    process_begin_kernel_op(life_proc, fork_sib);
+                    M23DD_EXPECT("begin_fork_op_ok", process_begin_fork_op(life_proc), true);
+                    process_t *unpub_child = process_create("m23dd_unpub_child");
+                    thread_t *unpub_child_t = thread_create("m23dd_unpub_ct", NULL, NULL);
+                    file_t *ff = vfs_open("/bin/socktest", 0);
+                    M23DD_EXPECT("unpub_child_alloc", unpub_child && unpub_child_t && ff, true);
+                    if (unpub_child && unpub_child_t && ff) {
+                        ff->refcount = 3; /* 1 sentinel + 1 FD + 1 VM region */
+                        unpub_child->fd_table[3] = ff;
+                        vm_region_t *cr = (vm_region_t *)kmalloc(sizeof(vm_region_t), KMALLOC_ZERO);
+                        cr->file = ff;
+                        cr->owner = unpub_child;
+                        unpub_child->vm_regions = cr;
+
+                        /* Exec begins while fork_sib is between allocation and publication */
+                        M23DD_EXPECT("exec_starts_during_fork", process_begin_exec(life_proc, exec_t), true);
+                        M23DD_EXPECT("new_fork_blocked_during_exec", process_begin_fork_op(life_proc), false);
+                        uint32_t ifl = irq_save();
+                        process_request_stop_siblings_locked(life_proc, exec_t);
+                        irq_restore(ifl);
+                        M23DD_EXPECT("fork_sib_marked_kill_pending", fork_sib->kill_pending, true);
+                        M23DD_EXPECT("fork_sib_not_killed_mid_kernel_op",
+                                     fork_sib->state != THREAD_TERMINATED, true);
+                        M23DD_EXPECT("exec_sees_active_fork_op",
+                                     process_has_other_active_ops(life_proc, exec_t), true);
+
+                        /* Record child PD phys addr before rollback to assert exact PMM reclamation */
+                        phys_addr_t unpub_pd = (phys_addr_t)unpub_child->address_space->page_directory;
+                        /* fork_sib unwinds: rolls back unpublished child & ends ops */
+                        process_rollback_unpublished_child(unpub_child, unpub_child_t);
+                        M23DD_EXPECT("fork_rollback_frees_child_pd", pmm_get_refcount(unpub_pd) == 0, true);
+                        M23DD_EXPECT("fork_rollback_releases_file_refs", ff->refcount == 1, true);
+                        vfs_close(ff);
+                        /* Re-run rollback on a warmed heap to assert exact 0 PMM frame delta */
+                        uint32_t warm_free = pmm_get_free_frames();
+                        process_t *unpub2 = process_create("m23dd_unpub2");
+                        thread_t *unpub2_t = thread_create("m23dd_unpub2_t", NULL, NULL);
+                        if (unpub2 && unpub2_t) {
+                            process_rollback_unpublished_child(unpub2, unpub2_t);
+                        }
+                        M23DD_EXPECT("fork_rollback_reclaims_frames",
+                                     pmm_get_free_frames() == warm_free, true);
+                        /* Refresh baseline after one-time kernel heap growth for test threads */
+                        exec_baseline_free = pmm_get_free_frames() - 1;
+                        process_end_fork_op(life_proc);
+                        process_end_kernel_op(life_proc, fork_sib);
+
+                        /* Safe to retire fork_sib once kernel_depth == 0 (clone_sib still idle) */
+                        ifl = irq_save();
+                        process_request_stop_siblings_locked(life_proc, exec_t);
+                        irq_restore(ifl);
+                        M23DD_EXPECT("fork_sib_retired_at_safe_point",
+                                     fork_sib->state == THREAD_TERMINATED, true);
+                        process_abort_exec(life_proc, exec_t);
+                    }
+
+                    /* --- In-flight clone interleaved with exec --- */
+                    list_push_back(&life_proc->threads, clone_sib);
+                    process_begin_kernel_op(life_proc, clone_sib);
+                    M23DD_EXPECT("begin_clone_op_ok", process_begin_clone_op(life_proc), true);
+                    uint32_t clone_baseline = pmm_get_free_frames();
+                    thread_t *unpub_clone_t = thread_create("m23dd_unpub_clone", NULL, NULL);
+                    M23DD_EXPECT("unpub_clone_alloc", unpub_clone_t != NULL, true);
+                    M23DD_EXPECT("exec_starts_during_clone", process_begin_exec(life_proc, exec_t), true);
+                    M23DD_EXPECT("new_clone_blocked_during_exec", process_begin_clone_op(life_proc), false);
+                    uint32_t ifl2 = irq_save();
+                    process_request_stop_siblings_locked(life_proc, exec_t);
+                    irq_restore(ifl2);
+                    M23DD_EXPECT("clone_sib_marked_kill_pending", clone_sib->kill_pending, true);
+                    M23DD_EXPECT("clone_sib_not_killed_mid_kernel_op",
+                                 clone_sib->state != THREAD_TERMINATED, true);
+                    M23DD_EXPECT("exec_sees_active_clone_op",
+                                 process_has_other_active_ops(life_proc, exec_t), true);
+
+                    /* clone_sib unwinds: destroys unpublished clone TCB & ends ops */
+                    thread_destroy(unpub_clone_t);
+                    process_end_clone_op(life_proc);
+                    process_end_kernel_op(life_proc, clone_sib);
+                    M23DD_EXPECT("clone_rollback_no_frame_leak",
+                                 pmm_get_free_frames() == clone_baseline, true);
+                    M23DD_EXPECT("no_active_ops_after_clone_unwind",
+                                 !process_has_other_active_ops(life_proc, exec_t), true);
+                    ifl2 = irq_save();
+                    process_request_stop_siblings_locked(life_proc, exec_t);
+                    irq_restore(ifl2);
+                    M23DD_EXPECT("clone_sib_retired_at_safe_point",
+                                 clone_sib->state == THREAD_TERMINATED, true);
+                    process_abort_exec(life_proc, exec_t);
+
+                    /* Verify process_exec() fails safely without mutating proc on bad image */
+                    address_space_t *saved_pe_as = life_proc->address_space;
+                    vm_region_t *saved_pe_regs = life_proc->vm_regions;
+                    address_space_t bad_pe_as = {0};
+                    bad_pe_as.page_directory = (uint32_t *)0x123; /* unaligned -> switch fails */
+                    exec_image_t bad_pe_img = {0};
+                    bad_pe_img.space = &bad_pe_as;
+                    M23DD_EXPECT("process_exec_bad_switch_fails",
+                                 process_exec(life_proc, &bad_pe_img) == -1, true);
+                    M23DD_EXPECT("process_exec_preserves_proc_on_fail",
+                                 life_proc->address_space == saved_pe_as &&
+                                 life_proc->vm_regions == saved_pe_regs &&
+                                 life_proc->state == PROCESS_RUNNING &&
+                                 life_proc->exec_owner == NULL, true);
+
+                    /* Detach and destroy exec_t (siblings are on retired_threads) */
+                    list_node_t *enode = list_find(&life_proc->threads, exec_t);
+                    if (enode) list_remove(&life_proc->threads, enode);
+                    thread_destroy(exec_t);
+                }
+            }
+
+            /* 6. File-backed VM region refcount released exactly once per region */
+            file_t *vf = vfs_open("/bin/socktest", 0);
+            M23DD_EXPECT("vfs_open_for_region_test", vf != NULL, true);
+            if (vf) {
+                /* Keep 1 sentinel ref so we can inspect refcount after vm_regions_destroy */
+                vf->refcount = 3; /* 1 sentinel + 2 owned regions */
+                vm_region_t *r1 = (vm_region_t *)kmalloc(sizeof(vm_region_t), KMALLOC_ZERO);
+                vm_region_t *r2 = (vm_region_t *)kmalloc(sizeof(vm_region_t), KMALLOC_ZERO);
+                r1->file = vf;
+                r2->file = vf;
+                r1->next = r2;
+                r2->next = NULL;
+                vm_regions_destroy(r1);
+                M23DD_EXPECT("file_backed_regions_drop_exact_refs", vf->refcount == 1, true);
+                vfs_close(vf);
+            }
+
+            /* 6b. Interruptible waitqueue cancellation & idempotent current-thread retirement */
+            {
+                file_t *pr = NULL, *pw = NULL;
+                socket_t *sk = sock_create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+                process_t *dummy_child = process_create("m23dd_wait_child");
+                thread_t *wq_exec_t = thread_create("m23dd_wq_exec", NULL, NULL);
+                thread_t *wq_cancel_sibs[4];
+                wq_cancel_sibs[0] = thread_create("m23dd_wq_pr", NULL, NULL);
+                wq_cancel_sibs[1] = thread_create("m23dd_wq_pw", NULL, NULL);
+                wq_cancel_sibs[2] = thread_create("m23dd_wq_sk", NULL, NULL);
+                wq_cancel_sibs[3] = thread_create("m23dd_wq_wp", NULL, NULL);
+                thread_t *ord_w1 = thread_create("m23dd_ord_w1", NULL, NULL);
+                thread_t *ord_w2 = thread_create("m23dd_ord_w2", NULL, NULL);
+                thread_t *texit_t = thread_create("m23dd_texit", NULL, NULL);
+                thread_t *dup_t = thread_create("m23dd_dup", NULL, NULL);
+                thread_t *drain_waiter = thread_create("m23dd_drain_w", NULL, NULL);
+
+                bool setup_ok = (pipe_create(&pr, &pw) == 0) && pr && pw && sk && dummy_child &&
+                                wq_exec_t && wq_cancel_sibs[0] && wq_cancel_sibs[1] &&
+                                wq_cancel_sibs[2] && wq_cancel_sibs[3] &&
+                                ord_w1 && ord_w2 && texit_t && dup_t && drain_waiter;
+                M23DD_EXPECT("wq_retire_test_setup", setup_ok, true);
+                if (setup_ok) {
+                    /* Account for any one-time kernel heap growth from test allocations;
+                     * dummy_child still holds 1 PD frame until destroyed below. */
+                    exec_baseline_free = pmm_get_free_frames();
+
+                    /* Test all 4 syscall paths with kill_pending set before sleep */
+                    uint32_t ef_before = 0, ef_after = 0;
+                    __asm__ volatile("pushf; pop %0" : "=r"(ef_before));
+                    bool if_orig = (ef_before & 0x200) != 0;
+
+                    bool saved_kp = current_thread->kill_pending;
+                    process_t *saved_proc = current_thread->process;
+                    current_thread->kill_pending = true;
+
+                    char pbuf[4] = {0};
+                    M23DD_EXPECT("pipe_read_interrupted_returns_err",
+                                 vfs_read(pr, pbuf, 1) == -1, true);
+                    __asm__ volatile("pushf; pop %0" : "=r"(ef_after));
+                    M23DD_EXPECT("pipe_read_interrupt_preserves_if",
+                                 ((ef_after & 0x200) != 0) == if_orig, true);
+
+                    pipe_t *p = (pipe_t *)pr->node->device;
+                    p->head = PIPE_BUF_SIZE;
+                    p->tail = 0;
+                    M23DD_EXPECT("pipe_write_interrupted_returns_err",
+                                 vfs_write(pw, "x", 1) == -1, true);
+                    __asm__ volatile("pushf; pop %0" : "=r"(ef_after));
+                    M23DD_EXPECT("pipe_write_interrupt_preserves_if",
+                                 ((ef_after & 0x200) != 0) == if_orig, true);
+
+                    M23DD_EXPECT("sock_recv_interrupted_returns_err",
+                                 sock_recvfrom(sk, pbuf, 1, NULL, NULL) == -1, true);
+
+                    dummy_child->parent = life_proc;
+                    dummy_child->state = PROCESS_RUNNING;
+                    list_push_back(&life_proc->children, dummy_child);
+                    current_thread->process = life_proc;
+                    M23DD_EXPECT("waitpid_interrupted_returns_err",
+                                 process_waitpid((int)dummy_child->pid, NULL) == -1, true);
+                    current_thread->process = saved_proc;
+                    current_thread->kill_pending = saved_kp;
+
+                    /* Test cancelling blocked siblings across all 4 interruptible waitqueues */
+                    wait_queue_t *queues[4] = {
+                        &p->read_queue, &p->write_queue, &sk->rx_wait, &life_proc->exit_wait_queue
+                    };
+                    wq_exec_t->process = life_proc;
+                    list_push_back(&life_proc->threads, wq_exec_t);
+                    for (int i = 0; i < 4; i++) {
+                        wq_cancel_sibs[i]->process = life_proc;
+                        list_push_back(&life_proc->threads, wq_cancel_sibs[i]);
+                        process_begin_kernel_op(life_proc, wq_cancel_sibs[i]);
+                        uint32_t ifl = irq_save();
+                        wq_cancel_sibs[i]->state = THREAD_BLOCKED;
+                        wq_cancel_sibs[i]->blocked_wq = queues[i];
+                        list_push_back(&queues[i]->list, wq_cancel_sibs[i]);
+                        irq_restore(ifl);
+                    }
+
+                    M23DD_EXPECT("wq_drain_sees_4_active_ops",
+                                 life_proc->active_kernel_ops == 4 &&
+                                 process_has_other_active_ops(life_proc, wq_exec_t), true);
+                    uint32_t ifl = irq_save();
+                    life_proc->drain_owner = wq_exec_t;
+                    process_request_stop_siblings_locked(life_proc, wq_exec_t);
+                    irq_restore(ifl);
+
+                    bool all_cancelled = true;
+                    bool all_cleared = true;
+                    bool all_ready_not_dead = true;
+                    bool repeat_cancel_false = true;
+                    for (int i = 0; i < 4; i++) {
+                        if (queues[i]->list.count != 0) all_cancelled = false;
+                        if (wq_cancel_sibs[i]->blocked_wq != NULL) all_cleared = false;
+                        if (wq_cancel_sibs[i]->state != THREAD_READY) all_ready_not_dead = false;
+                        if (waitqueue_cancel_thread(queues[i], wq_cancel_sibs[i])) repeat_cancel_false = false;
+                        scheduler_dequeue(wq_cancel_sibs[i]);
+                    }
+                    M23DD_EXPECT("wq_all_4_queues_emptied", all_cancelled, true);
+                    M23DD_EXPECT("wq_all_4_blocked_wq_cleared", all_cleared, true);
+                    M23DD_EXPECT("wq_all_4_woken_not_killed", all_ready_not_dead, true);
+                    M23DD_EXPECT("wq_repeat_cancel_returns_false", repeat_cancel_false, true);
+
+                    /* Unwind each sibling's kernel op; drain must then finish immediately */
+                    for (int i = 0; i < 4; i++) {
+                        process_end_kernel_op(life_proc, wq_cancel_sibs[i]);
+                    }
+                    M23DD_EXPECT("wq_ops_zero_after_unwind",
+                                 life_proc->active_kernel_ops == 0 &&
+                                 !process_has_other_active_ops(life_proc, wq_exec_t), true);
+                    /* Calling process_drain_siblings retires the 4 unwound siblings & returns */
+                    process_drain_siblings(life_proc, wq_exec_t);
+                    M23DD_EXPECT("wq_drain_completed_and_retired_4",
+                                 life_proc->drain_owner == NULL &&
+                                 wq_cancel_sibs[0]->state == THREAD_TERMINATED &&
+                                 wq_cancel_sibs[1]->state == THREAD_TERMINATED &&
+                                 wq_cancel_sibs[2]->state == THREAD_TERMINATED &&
+                                 wq_cancel_sibs[3]->state == THREAD_TERMINATED, true);
+
+                    /* Ordinary wake_one / wake_all clear blocked_wq */
+                    wait_queue_t ord_wq;
+                    waitqueue_init(&ord_wq);
+                    ord_w1->state = THREAD_BLOCKED;
+                    ord_w1->blocked_wq = &ord_wq;
+                    ord_w2->state = THREAD_BLOCKED;
+                    ord_w2->blocked_wq = &ord_wq;
+                    list_push_back(&ord_wq.list, ord_w1);
+                    list_push_back(&ord_wq.list, ord_w2);
+                    waitqueue_wake_one(&ord_wq);
+                    M23DD_EXPECT("ord_wake_one_clears_blocked_wq",
+                                 ord_w1->state == THREAD_READY && ord_w1->blocked_wq == NULL, true);
+                    waitqueue_wake_all(&ord_wq);
+                    M23DD_EXPECT("ord_wake_all_clears_blocked_wq",
+                                 ord_w2->state == THREAD_READY && ord_w2->blocked_wq == NULL, true);
+                    scheduler_dequeue(ord_w1);
+                    scheduler_dequeue(ord_w2);
+
+                    /* Idempotent sys_thread_exit() retirement helper test */
+                    uint32_t ret_before = process_get_retired_thread_count();
+                    texit_t->process = life_proc;
+                    list_push_back(&life_proc->threads, texit_t);
+                    process_begin_kernel_op(life_proc, texit_t);
+                    M23DD_EXPECT("texit_op_counted",
+                                 life_proc->active_kernel_ops == 1 && texit_t->kernel_depth == 1, true);
+                    ifl = irq_save();
+                    process_retire_current_locked(life_proc, texit_t);
+                    process_retire_current_locked(life_proc, texit_t); /* second call must be no-op */
+                    irq_restore(ifl);
+                    M23DD_EXPECT("texit_retire_clears_op_once",
+                                 life_proc->active_kernel_ops == 0 && texit_t->kernel_depth == 0, true);
+                    M23DD_EXPECT("texit_retire_idempotent_list",
+                                 process_get_retired_thread_count() == ret_before + 1 &&
+                                 texit_t->state == THREAD_TERMINATED, true);
+
+                    /* Duplicate process_exit() path: releases active_kernel_ops & wakes drain owner */
+                    life_proc->state = PROCESS_EXITING;
+                    life_proc->drain_owner = wq_exec_t;
+                    process_begin_kernel_op(life_proc, wq_exec_t);
+                    dup_t->process = life_proc;
+                    list_push_back(&life_proc->threads, dup_t);
+                    process_begin_kernel_op(life_proc, dup_t);
+                    drain_waiter->state = THREAD_BLOCKED;
+                    list_push_back(&life_proc->drain_wait_queue.list, drain_waiter);
+                    M23DD_EXPECT("dup_exit_ops_counted", life_proc->active_kernel_ops == 2, true);
+                    ifl = irq_save();
+                    process_retire_current_locked(life_proc, dup_t);
+                    irq_restore(ifl);
+                    M23DD_EXPECT("dup_exit_releases_op_and_wakes_drain",
+                                 dup_t->kernel_depth == 0 &&
+                                 life_proc->active_kernel_ops == 1 &&
+                                 !process_has_other_active_ops(life_proc, wq_exec_t) &&
+                                 life_proc->drain_wait_queue.list.count == 0 &&
+                                 drain_waiter->state == THREAD_READY, true);
+                    scheduler_dequeue(drain_waiter);
+                    process_end_kernel_op(life_proc, wq_exec_t);
+                    life_proc->drain_owner = NULL;
+                    life_proc->state = PROCESS_RUNNING;
+
+                    /* Cleanup non-retired resources */
+                    list_node_t *wn = list_find(&life_proc->threads, wq_exec_t);
+                    if (wn) list_remove(&life_proc->threads, wn);
+                    thread_destroy(wq_exec_t);
+                    thread_destroy(ord_w1);
+                    thread_destroy(ord_w2);
+                    thread_destroy(drain_waiter);
+                    vfs_close(pr);
+                    vfs_close(pw);
+                    sock_close(sk);
+                    phys_addr_t dummy_pd = (phys_addr_t)dummy_child->address_space->page_directory;
+                    address_space_destroy(dummy_child->address_space);
+                    dummy_child->address_space = NULL;
+                    process_destroy(dummy_child);
+                    M23DD_EXPECT("wq_dummy_child_pd_freed", pmm_get_refcount(dummy_pd) == 0, true);
+                    M23DD_EXPECT("wq_cleanup_restores_frame_count",
+                                 pmm_get_free_frames() == exec_baseline_free + 1, true);
+                }
+            }
+
+#ifdef ATLAS_PMM_TESTING
+            /* 7. Mid-exec_load OOM restores exact CR3, clears override, leaks zero frames */
+            exec_image_t oom_img = {0};
+            uint32_t before_oom_exec = pmm_get_free_frames();
+            pmm_test_set_oom_after(2); /* allow PD + first PT, fail mid-load */
+            int oom_rc = exec_load("/bin/socktest", &oom_img, 1, ok_argv, 1, ok_envp);
+            pmm_test_clear_oom();
+            M23DD_EXPECT("oom_exec_fails", oom_rc != 0, true);
+            M23DD_EXPECT("oom_exec_restores_cr3", (vmm_get_current_cr3() & 0xFFFFF000) == orig_cr3, true);
+            M23DD_EXPECT("oom_exec_clears_override", current_thread->active_as_override == NULL, true);
+            M23DD_EXPECT("oom_exec_no_frame_leak", pmm_get_free_frames() == before_oom_exec, true);
+#endif
+
+            process_destroy(life_proc);
+        }
+
+        M23DD_EXPECT("m23dd_baseline_restored", pmm_get_free_frames() == exec_baseline_free + 1, true);
+        if (m23dd_fail == 0) {
+            log_info("M2.3d-d Lifecycle Tests: PASS (%d/%d)", m23dd_pass, m23dd_pass + m23dd_fail);
+        } else {
+            log_error("M2.3d-d Lifecycle Tests: FAIL (%d passed, %d failed)", m23dd_pass, m23dd_fail);
+        }
+        #undef M23DD_EXPECT
+    }
+
     user_proc = process_create("user_init");
     
     // Open standard IO for the init process
@@ -1639,14 +2387,22 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
         address_space_destroy(user_proc->address_space);
         user_proc->address_space = user_image.space;
         user_proc->vm_regions = user_image.regions;
+        vm_regions_set_owner(user_proc->vm_regions, user_proc);
         
         thread_t *uthr = thread_create("user_main", user_init_thread, NULL);
         uthr->process = user_proc; // Associate thread with process
+        list_push_back(&user_proc->threads, uthr);
         scheduler_enqueue(uthr);
         
         // Start 18G injector thread
         thread_t *inj_thr = thread_create("18g_injector", test_18g_injector, dummy);
         scheduler_enqueue(inj_thr);
+
+        // Start M2.3d-d live IF=1 pipe wakeup & real sys_thread_exit() verification thread
+        thread_t *live_thr = thread_create("m23dd_live_verify", m23dd_live_verify_thread, NULL);
+        if (live_thr) {
+            scheduler_enqueue(live_thr);
+        }
     } else {
         log_error("Failed to load /bin/socktest");
     }

@@ -45,11 +45,23 @@ void scheduler_sleep_ms(uint32_t ms) {
     scheduler_sleep_ticks(ticks);
 }
 
+void scheduler_sleep_remove(thread_t *thread) {
+    if (!thread) return;
+    list_node_t *node = list_find(&sleep_queue, thread);
+    if (node) {
+        list_remove(&sleep_queue, node);
+    }
+}
+
 void scheduler_wake_sleeping(void) {
     uint32_t current_tick = timer_get_ticks();
-    
+
     while (sleep_queue.head) {
         thread_t *thread = (thread_t *)sleep_queue.head->value;
+        if (thread->state == THREAD_TERMINATED) {
+            list_pop_front(&sleep_queue);
+            continue;
+        }
         if (thread->wakeup_tick <= current_tick) {
             list_pop_front(&sleep_queue);
             scheduler_enqueue(thread);

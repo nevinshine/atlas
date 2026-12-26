@@ -644,13 +644,14 @@ bool vmm_sync_kernel_pdes(phys_addr_t target_phys_dir) {
     return true;
 }
 
-void vmm_switch_directory(uint32_t *phys_dir) {
+bool vmm_switch_directory(uint32_t *phys_dir) {
     phys_addr_t target_phys = (phys_addr_t)phys_dir;
     if (target_phys == 0 || (target_phys & (PAGE_SIZE - 1)) != 0) {
-        return;
+        return false;
     }
     if (!vmm_sync_kernel_pdes(target_phys)) {
-        return;
+        return false;
     }
     __asm__ volatile("mov %0, %%cr3" :: "r"(target_phys) : "memory");
+    return true;
 }

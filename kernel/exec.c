@@ -5,6 +5,8 @@
 #include "kernel/vmm.h"
 #include "kernel/log.h"
 #include "kernel/elf.h"
+#include "kernel/interrupts.h"
+#include "kernel/scheduler/thread.h"
 #include "lib/string.h"
 #include "lib/memory.h"
 
@@ -45,68 +47,117 @@ static int elf_validate(file_t *f, Elf32_Ehdr *out_ehdr) {
     return 0;
 }
 
-static int elf_load_segments(file_t *f, Elf32_Ehdr *ehdr, address_space_t *as, vm_region_t **regions_head) {
-    switch_address_space(as);
-    
+/* Preemption-safe temporary address-space scope for exec_load().
+ * Setting current_thread->active_as_override under a brief IRQ-disabled section
+ * tells switch_thread() to keep this thread on the staging address space across
+ * timer preemptions while sibling threads of the same process remain on the old
+ * process address space. IRQs remain enabled during VFS reads and allocations. */
+typedef struct {
+    thread_t *thread;
+    address_space_t *prev_override;
+    phys_addr_t prev_cr3;
+    bool active;
+} exec_as_ctx_t;
+
+static bool exec_begin_as(address_space_t *as, exec_as_ctx_t *ctx) {
+    if (!as || !as->page_directory || !ctx) return false;
+    uint32_t flags = irq_save();
+    ctx->thread = current_thread;
+    ctx->prev_override = ctx->thread ? ctx->thread->active_as_override : NULL;
+    ctx->prev_cr3 = vmm_get_current_cr3() & 0xFFFFF000;
+    /* Only install active_as_override once CR3 actually switches to staging AS. */
+    if (!vmm_switch_directory(as->page_directory)) {
+        ctx->active = false;
+        irq_restore(flags);
+        return false;
+    }
+    if (ctx->thread) {
+        ctx->thread->active_as_override = as;
+    }
+    ctx->active = true;
+    irq_restore(flags);
+    return true;
+}
+
+static bool exec_end_as(exec_as_ctx_t *ctx) {
+    if (!ctx || !ctx->active) return true;
+    uint32_t flags = irq_save();
+    if ((vmm_get_current_cr3() & 0xFFFFF000) != ctx->prev_cr3) {
+        /* Never clear the override or report success if CR3 failed to restore. */
+        if (!vmm_switch_directory((uint32_t *)ctx->prev_cr3)) {
+            irq_restore(flags);
+            return false;
+        }
+    }
+    if (ctx->thread) {
+        ctx->thread->active_as_override = ctx->prev_override;
+    }
+    ctx->active = false;
+    irq_restore(flags);
+    return true;
+}
+
+/* Caller MUST have entered an exec_begin_as(as, ...) scope. */
+static int elf_load_segments(file_t *f, Elf32_Ehdr *ehdr, vm_region_t **regions_head) {
     for (int i = 0; i < ehdr->e_phnum; i++) {
         Elf32_Phdr phdr;
         f->offset = ehdr->e_phoff + (i * ehdr->e_phentsize);
         if (vfs_read(f, &phdr, sizeof(Elf32_Phdr)) != sizeof(Elf32_Phdr)) {
-            switch_address_space(NULL);
             return -1;
         }
-        
+
         if (phdr.p_type == PT_LOAD) {
             uint32_t page_aligned_vaddr = phdr.p_vaddr & ~0xFFF;
             uint32_t offset_in_page = phdr.p_vaddr & 0xFFF;
             uint32_t total_size = phdr.p_memsz + offset_in_page;
             uint32_t num_pages = (total_size + PAGE_SIZE - 1) / PAGE_SIZE;
-            
+
             uint32_t flags = PAGE_PRESENT | PAGE_USER;
             if (phdr.p_flags & PF_W) flags |= PAGE_WRITE;
             // Note: x86 32-bit without PAE doesn't have NX bit, so PF_X is implicit if mapped.
-            
+
             for (uint32_t j = 0; j < num_pages; j++) {
                 phys_addr_t paddr = pmm_alloc_frame();
                 if (!paddr || !vmm_map(page_aligned_vaddr + j * PAGE_SIZE, paddr, flags)) {
                     if (paddr) pmm_free_frame(paddr);
                     log_error("exec_load: out of memory mapping segment");
-                    switch_address_space(NULL);
                     return -1;
                 }
             }
-            
+
             // Create vm_region_t for this segment
             vm_region_t *reg = (vm_region_t *)kmalloc(sizeof(vm_region_t), KMALLOC_ZERO);
+            if (!reg) {
+                log_error("exec_load: out of memory allocating segment region");
+                return -1;
+            }
             reg->start = page_aligned_vaddr;
             reg->end = page_aligned_vaddr + num_pages * PAGE_SIZE;
             reg->flags = flags;
             reg->is_anonymous = 1; // It is eagerly mapped and populated, so COW won't try to read from file
             reg->is_shared = 0;
             reg->is_lazy = 0;
-            
+
             reg->next = *regions_head;
             *regions_head = reg;
-            
+
             // Read file data
             if (phdr.p_filesz > 0) {
                 f->offset = phdr.p_offset;
                 int read_res = vfs_read(f, (void *)phdr.p_vaddr, phdr.p_filesz);
                 if (read_res < 0 || (uint32_t)read_res != phdr.p_filesz) {
                     log_error("exec_load: failed to read segment data");
-                    switch_address_space(NULL);
                     return -1;
                 }
             }
-            
+
             // Zero out BSS
             if (phdr.p_memsz > phdr.p_filesz) {
                 memset((void *)(phdr.p_vaddr + phdr.p_filesz), 0, phdr.p_memsz - phdr.p_filesz);
             }
         }
     }
-    
-    switch_address_space(NULL);
+
     return 0;
 }
 
@@ -274,41 +325,43 @@ int exec_load(const char *path, exec_image_t *out_image, int argc, const char *a
     }
     
     vm_region_t *regions = NULL;
-    
-    if (elf_load_segments(interp_f, &interp_ehdr, as, &regions) != 0) {
-        address_space_destroy(as);
-        vfs_close(interp_f);
-        // We should really clean up regions if this fails, but panic/exit usually handles it
-        return -1;
+    exec_as_ctx_t as_ctx = {0};
+    if (!exec_begin_as(as, &as_ctx)) {
+        log_error("exec_load: failed to switch to staging address space");
+        goto fail;
     }
-    
+
+    if (elf_load_segments(interp_f, &interp_ehdr, &regions) != 0) {
+        goto fail;
+    }
+
     // Map user stack (4 pages = 16KB)
-    switch_address_space(as);
     for (int i = 1; i <= 4; i++) {
         uint32_t stack_page_virt = as->stack_top - (i * PAGE_SIZE);
         phys_addr_t stack_phys = pmm_alloc_frame();
         if (!stack_phys || !vmm_map(stack_page_virt, stack_phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
             if (stack_phys) pmm_free_frame(stack_phys);
             log_error("exec_load: out of memory mapping user stack");
-            switch_address_space(NULL);
-            address_space_destroy(as);
-            vfs_close(interp_f);
-            return -1;
+            goto fail;
         }
     }
-    
+
     // Create a VM region for the stack so that COW and page faults work
     vm_region_t *stack_region = (vm_region_t *)kmalloc(sizeof(vm_region_t), KMALLOC_ZERO);
+    if (!stack_region) {
+        log_error("exec_load: out of memory allocating stack region");
+        goto fail;
+    }
     stack_region->start = as->stack_top - (4 * PAGE_SIZE);
     stack_region->end = as->stack_top;
     stack_region->flags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
     stack_region->is_anonymous = 1;
     stack_region->is_shared = 0;
     stack_region->is_lazy = 0; // Already eagerly mapped
-    
+
     stack_region->next = regions;
     regions = stack_region;
-    
+
     // Compute heap_base based on the highest loaded ELF segment
     uintptr_t max_end = 0;
     vm_region_t *r = regions;
@@ -318,14 +371,14 @@ int exec_load(const char *path, exec_image_t *out_image, int argc, const char *a
         }
         r = r->next;
     }
-    
+
     // Page align and set a small gap (e.g., 4 pages)
     as->heap_base = ((max_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)) + (4 * PAGE_SIZE);
     as->heap_end = as->heap_base;
-    
+
     // mmap_next will start at a safe high address, e.g., 0x60000000
     as->mmap_next = 0x60000000;
-    
+
     Elf32_auxv_t auxv[] = {
         {AT_PHDR, 0}, // Atlas does not map target executable's headers
         {AT_PHENT, sizeof(Elf32_Phdr)},
@@ -341,17 +394,28 @@ int exec_load(const char *path, exec_image_t *out_image, int argc, const char *a
         {AT_EXECFN, 0}
     };
     int auxc = sizeof(auxv)/sizeof(auxv[0]);
-    
+
     uint32_t initial_sp = build_initial_stack(as->stack_top, argc, argv, envc, envp, auxv, auxc);
-    
-    switch_address_space(NULL);
-    
+
+    if (!exec_end_as(&as_ctx)) {
+        panic("exec_load: failed to restore previous CR3 after load");
+    }
+
     out_image->space = as;
     out_image->entry = (void *)interp_ehdr.e_entry;
     out_image->user_stack = (void *)initial_sp;
     out_image->regions = regions;
-    
+
     vfs_close(interp_f);
     log_info("exec_load: loaded %s via interpreter %s", path, interp_path);
     return 0;
+
+fail:
+    if (!exec_end_as(&as_ctx)) {
+        panic("exec_load: failed to restore previous CR3 on failure rollback");
+    }
+    vm_regions_destroy(regions);
+    address_space_destroy(as);
+    vfs_close(interp_f);
+    return -1;
 }

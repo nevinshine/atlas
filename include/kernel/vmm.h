@@ -48,7 +48,10 @@ uint32_t *vmm_clone_address_space(void);
  * canonical kernel page directory, or the currently active CR3.
  * Internal temporary-slot mapping failures panic explicitly after unlocking. */
 bool vmm_destroy_directory(uint32_t *phys_dir);
-void vmm_switch_directory(uint32_t *phys_dir);
+/* Synchronize canonical kernel PDEs into phys_dir and load it into CR3.
+ * Returns false (leaving CR3 unchanged) if phys_dir is NULL, unaligned, or
+ * kernel PDE synchronization fails. */
+bool vmm_switch_directory(uint32_t *phys_dir);
 
 /* Physical CR3 value currently loaded in the CPU (never cast to a dereferenceable
  * kernel pointer because the identity mapping is removed during vmm_init()). */

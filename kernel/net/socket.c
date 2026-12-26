@@ -180,8 +180,11 @@ int sock_recvfrom(socket_t *sock, void *buf, size_t len, uint32_t *src_ip, uint1
     spin_lock(&sock->rx_lock);
     
     while (!sock->rx_queue_head) {
-        waitqueue_sleep(&sock->rx_wait, &sock->rx_lock);
-        // after waking up, rx_lock is re-acquired
+        if (!waitqueue_sleep_interruptible(&sock->rx_wait, &sock->rx_lock)) {
+            return -1;
+        }
+        /* waitqueue_sleep_interruptible does not re-acquire sock->rx_lock. */
+        spin_lock(&sock->rx_lock);
     }
     
     socket_datagram_t *dgram = sock->rx_queue_head;

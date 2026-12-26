@@ -17,8 +17,12 @@ static int pipe_vfs_read(file_t *file, void *buffer, size_t size, uint32_t offse
             return 0; // EOF
         }
         
-        waitqueue_sleep(&p->read_queue, &p->lock);
-        spin_lock_irqsave(&p->lock, &flags);
+        if (!waitqueue_sleep_interruptible(&p->read_queue, &p->lock)) {
+            irq_restore(flags);
+            return -1;
+        }
+        /* Helper returns with IRQs disabled; keep original flags for final unlock. */
+        spin_lock(&p->lock);
     }
     
     size_t available = p->head - p->tail;
@@ -58,8 +62,12 @@ static int pipe_vfs_write(file_t *file, const void *buffer, size_t size, uint32_
         }
         
         while ((p->head - p->tail) == PIPE_BUF_SIZE) { // Full
-            waitqueue_sleep(&p->write_queue, &p->lock);
-            spin_lock_irqsave(&p->lock, &flags);
+            if (!waitqueue_sleep_interruptible(&p->write_queue, &p->lock)) {
+                irq_restore(flags);
+                return -1;
+            }
+            /* Helper returns with IRQs disabled; keep original flags for final unlock. */
+            spin_lock(&p->lock);
             
             if (p->readers == 0) {
                 spin_unlock_irqrestore(&p->lock, flags);

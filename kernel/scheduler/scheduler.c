@@ -52,6 +52,15 @@ void scheduler_init(void) {
 }
 
 void scheduler_enqueue(thread_t *thread) {
+    if (!thread || thread->state == THREAD_TERMINATED) {
+        return;
+    }
+    for (uint32_t i = 0; i < queue_count; i++) {
+        if (ready_queue[i] == thread) {
+            thread->state = THREAD_READY;
+            return;
+        }
+    }
     if (queue_count >= MAX_TASKS) {
         log_error("Ready queue full!");
         return;
@@ -140,17 +149,22 @@ void scheduler_yield(void) {
 }
 
 void scheduler_exit_current(void) {
+    /* Disable IRQs without saving/restoring flags across a one-way switch. */
+    __asm__ volatile("cli" ::: "memory");
     current_thread->state = THREAD_TERMINATED;
+    current_thread->active_as_override = NULL;
     scheduler_dequeue(current_thread);
-    
-    /* Pick the next thread and switch to it.
-     * We never return from this. */
+
+    /* Pick the next thread and switch to it. We never return from this. */
     thread_t *next = scheduler_pick_next();
     thread_t *old = current_thread;
     next->state = THREAD_RUNNING;
     current_thread = next;
     stat_context_switches++;
     switch_thread(old, next);
+
+    /* Unreachable unless scheduler returned current thread with no idle task. */
+    while (1) { __asm__ volatile("hlt"); }
 }
 
 void scheduler_block_current(void) {
@@ -168,15 +182,25 @@ void scheduler_block_current(void) {
 }
 
 void scheduler_make_ready(thread_t *thread) {
-    if (thread) {
-        scheduler_enqueue(thread);
+    if (!thread || thread->state == THREAD_TERMINATED) {
+        return;
     }
+    scheduler_enqueue(thread);
 }
 
 void switch_thread(thread_t *old, thread_t *new) {
-    if (old->process != new->process) {
-        if (new->process && new->process->address_space) {
-            switch_address_space(new->process->address_space);
+    address_space_t *target_as = new->active_as_override
+        ? new->active_as_override
+        : (new->process ? new->process->address_space : NULL);
+    phys_addr_t target_cr3 = (target_as && target_as->page_directory)
+        ? ((phys_addr_t)target_as->page_directory & 0xFFFFF000)
+        : (VIRT_TO_PHYS(vmm_get_kernel_directory()) & 0xFFFFF000);
+
+    if ((vmm_get_current_cr3() & 0xFFFFF000) != target_cr3) {
+        /* vmm_switch_directory() synchronizes canonical kernel PDEs before CR3 reload.
+         * Never continue dispatching a thread under the wrong address space. */
+        if (!vmm_switch_directory((uint32_t *)target_cr3)) {
+            panic("switch_thread: failed to switch CR3");
         }
     }
     

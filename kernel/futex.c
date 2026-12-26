@@ -11,6 +11,20 @@ void futex_init(void) {
     futex_waiters = NULL;
 }
 
+void futex_remove_thread(thread_t *target) {
+    if (!target) return;
+    thread_t **curr = &futex_waiters;
+    while (*curr != NULL) {
+        if (*curr == target) {
+            *curr = target->next_futex;
+            target->next_futex = NULL;
+            target->futex_uaddr = NULL;
+            return;
+        }
+        curr = &(*curr)->next_futex;
+    }
+}
+
 // Atomically check the value at `uaddr` and block if it matches `val`.
 // We rely on the fact that this is called from within a syscall handler (interrupts disabled)
 // so checking the value and blocking is atomic with respect to other threads calling sys_futex.
@@ -49,9 +63,11 @@ static int futex_wake(uint32_t *uaddr, uint32_t count) {
             thread->next_futex = NULL;
             thread->futex_uaddr = NULL;
             
-            // Wake up
-            scheduler_make_ready(thread);
-            woken++;
+            // Wake up only if not terminated
+            if (thread->state != THREAD_TERMINATED) {
+                scheduler_make_ready(thread);
+                woken++;
+            }
         } else {
             curr = &thread->next_futex;
         }

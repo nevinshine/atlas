@@ -41,6 +41,18 @@ typedef struct thread {
     
     uint32_t *futex_uaddr;      // Address this thread is waiting on (if blocked)
     struct thread *next_futex;  // Link for the futex wait queue
+
+    /* Temporary execution address space (e.g., during exec_load()).
+     * Appended at end to preserve CTX_ESP = 36 in switch.s. */
+    struct address_space *active_as_override;
+
+    /* Cooperative termination & kernel execution depth (safe-point tracking). */
+    bool kill_pending;
+    uint32_t kernel_depth;
+
+    /* Interruptible wait queue this thread is currently blocked on (NULL otherwise).
+     * Never set for uninterruptible waits (mutex_acquire, process_drain_siblings). */
+    struct wait_queue *blocked_wq;
 } thread_t;
 
 /* PID allocation */
