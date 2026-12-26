@@ -777,6 +777,196 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
         log_error("VM Isolation Test: FAIL (Proc A sees %d)", *addr);
     }
 
+    // M2.3a: vmm_check_user_access() & uaccess validation tests
+    {
+        extern int copy_from_user(void *dest, const void *src, size_t size);
+        extern int copy_to_user(void *dest, const void *src, size_t size);
+        int m23a_pass = 0;
+        int m23a_fail = 0;
+
+        #define M23A_EXPECT(name, expr, expected) do { \
+            bool _got = (expr); \
+            if (_got == (expected)) { \
+                m23a_pass++; \
+            } else { \
+                m23a_fail++; \
+                log_error("M2.3a FAIL: %s (got %d, expected %d)", name, _got, (int)(expected)); \
+            } \
+        } while (0)
+
+        /* Map temporary test pages in Proc A:
+         *   0x400000: already mapped RW user
+         *   0x401000: intentionally unmapped
+         *   0x402000: present supervisor-only (no PAGE_USER)
+         *   0x403000: present RO user
+         *   0x800000: present RW user in separate PDE (PD[2]) for PDE permission checks
+         *   0x801000: intentionally unmapped in PD[2] for lazy region under RO PDE check
+         */
+        uint32_t *active_pd = (uint32_t *)0xFFFFF000;
+        uint32_t saved_pd2 = active_pd[2];
+        bool pt2_allocated_by_test = !(saved_pd2 & PAGE_PRESENT);
+
+        if (vmm_is_mapped(0x402000) || vmm_is_mapped(0x403000) ||
+            vmm_is_mapped(0x800000) || vmm_is_mapped(0x801000)) {
+            log_error("M2.3a FAIL: temporary test virtual addresses already occupied");
+            m23a_fail++;
+        } else {
+        phys_addr_t p_sup = pmm_alloc_frame();
+        phys_addr_t p_ro = pmm_alloc_frame();
+        phys_addr_t p_pde = pmm_alloc_frame();
+        vmm_map(0x402000, p_sup, PAGE_PRESENT | PAGE_WRITE);
+        vmm_map(0x403000, p_ro, PAGE_PRESENT | PAGE_USER);
+        vmm_map(0x800000, p_pde, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+        phys_addr_t pt2_phys = pt2_allocated_by_test ? (active_pd[2] & 0xFFFFF000) : 0;
+
+        /* Synthetic vm_regions for lazy/PROT_NONE/supervisor/degenerate checks */
+        vm_region_t reg_pd2_lazy_rw = {0};
+        reg_pd2_lazy_rw.start = 0x801000;
+        reg_pd2_lazy_rw.end = 0x802000;
+        reg_pd2_lazy_rw.flags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+        reg_pd2_lazy_rw.is_lazy = 1;
+
+        vm_region_t reg_degen = {0};
+        reg_degen.start = 0x50005000;
+        reg_degen.end = 0x50005000;
+        reg_degen.flags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+        reg_degen.is_lazy = 1;
+        reg_degen.next = &reg_pd2_lazy_rw;
+
+        vm_region_t reg_sup = {0};
+        reg_sup.start = 0x50004000;
+        reg_sup.end = 0x50005000;
+        reg_sup.flags = PAGE_PRESENT | PAGE_WRITE;
+        reg_sup.is_lazy = 1;
+        reg_sup.next = &reg_degen;
+
+        vm_region_t reg_none = {0};
+        reg_none.start = 0x50003000;
+        reg_none.end = 0x50004000;
+        reg_none.flags = PAGE_USER; /* PROT_NONE: no PAGE_PRESENT */
+        reg_none.is_lazy = 1;
+        reg_none.next = &reg_sup;
+
+        vm_region_t reg_lazy_ro = {0};
+        reg_lazy_ro.start = 0x50002000;
+        reg_lazy_ro.end = 0x50003000;
+        reg_lazy_ro.flags = PAGE_PRESENT | PAGE_USER;
+        reg_lazy_ro.is_lazy = 1;
+        reg_lazy_ro.next = &reg_none;
+
+        vm_region_t reg_lazy_rw = {0};
+        reg_lazy_rw.start = 0x50000000;
+        reg_lazy_rw.end = 0x50002000;
+        reg_lazy_rw.flags = PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+        reg_lazy_rw.is_lazy = 1;
+        reg_lazy_rw.next = &reg_lazy_ro;
+
+        process_t *saved_proc = current_thread->process;
+        vm_region_t *saved_regions = proc_a->vm_regions;
+        current_thread->process = proc_a;
+        proc_a->vm_regions = &reg_lazy_rw;
+
+        /* 1. Zero-length access */
+        M23A_EXPECT("zero_len_user_rw", vmm_check_user_access(0x400000, 0, false), true);
+        M23A_EXPECT("zero_len_null", vmm_check_user_access(0x0, 0, false), true);
+        M23A_EXPECT("zero_len_last_user_byte", vmm_check_user_access(0xBFFFFFFF, 0, true), true);
+        M23A_EXPECT("zero_len_kernel_base", vmm_check_user_access(0xC0000000, 0, false), false);
+        M23A_EXPECT("zero_len_high_kernel", vmm_check_user_access(0xFFFFFFFF, 0, true), false);
+
+        /* 2. Integer-overflow ranges */
+        M23A_EXPECT("overflow_m2_vmm_001_poc", vmm_check_user_access(0x400500, 0xFFFFFFFF, false), false);
+        M23A_EXPECT("overflow_wrap_to_zero", vmm_check_user_access(0x400000, 0xFFC00000, false), false);
+        M23A_EXPECT("overflow_wrap_past_zero", vmm_check_user_access(0x400000, 0xFFC00001, true), false);
+        M23A_EXPECT("overflow_low_addr_max_len", vmm_check_user_access(0x1000, 0xFFFFFFFF, false), false);
+
+        /* 3. User/kernel boundary */
+        M23A_EXPECT("boundary_kernel_base_1b", vmm_check_user_access(0xC0000000, 1, false), false);
+        M23A_EXPECT("boundary_cross_1b", vmm_check_user_access(0xBFFFFFFF, 2, false), false);
+        M23A_EXPECT("boundary_cross_last_page", vmm_check_user_access(0xBFFFF000, 0x1001, false), false);
+        M23A_EXPECT("boundary_last_user_page_unmapped", vmm_check_user_access(0xBFFFF000, 0x1000, false), false);
+        M23A_EXPECT("boundary_huge_span", vmm_check_user_access(0x400000, 0xC0000000, false), false);
+
+        /* 4. Present mapped & unmapped pages */
+        M23A_EXPECT("present_rw_read", vmm_check_user_access(0x400000, 4, false), true);
+        M23A_EXPECT("present_rw_write", vmm_check_user_access(0x400000, 4, true), true);
+        M23A_EXPECT("present_rw_last_byte", vmm_check_user_access(0x400FFF, 1, true), true);
+        M23A_EXPECT("present_into_unmapped", vmm_check_user_access(0x400FFF, 2, false), false);
+        M23A_EXPECT("unmapped_page", vmm_check_user_access(0x401000, 4, false), false);
+        M23A_EXPECT("present_supervisor_only", vmm_check_user_access(0x402000, 4, false), false);
+        M23A_EXPECT("present_ro_read", vmm_check_user_access(0x403000, 4, false), true);
+        M23A_EXPECT("present_ro_write", vmm_check_user_access(0x403000, 4, true), false);
+
+        /* 5. PDE PAGE_USER and PAGE_WRITE enforcement */
+        uint32_t test_pd2 = active_pd[2];
+        M23A_EXPECT("pde_user_rw_read", vmm_check_user_access(0x800000, 4, false), true);
+        M23A_EXPECT("pde_user_rw_write", vmm_check_user_access(0x800000, 4, true), true);
+        active_pd[2] = (test_pd2 | PAGE_USER) & ~PAGE_WRITE;
+        vmm_invalidate(0x800000);
+        vmm_invalidate(0x801000);
+        M23A_EXPECT("pde_ro_present_rw_read", vmm_check_user_access(0x800000, 4, false), true);
+        M23A_EXPECT("pde_ro_present_rw_write", vmm_check_user_access(0x800000, 4, true), false);
+        M23A_EXPECT("pde_ro_lazy_rw_read", vmm_check_user_access(0x801000, 4, false), true);
+        M23A_EXPECT("pde_ro_lazy_rw_write", vmm_check_user_access(0x801000, 4, true), false);
+        active_pd[2] = test_pd2 & ~PAGE_USER;
+        vmm_invalidate(0x800000);
+        vmm_invalidate(0x801000);
+        M23A_EXPECT("pde_user_cleared", vmm_check_user_access(0x800000, 4, false), false);
+        active_pd[2] = test_pd2;
+        vmm_invalidate(0x800000);
+        vmm_invalidate(0x801000);
+
+        /* 6. PROT_NONE, supervisor-only, and degenerate vm_regions */
+        M23A_EXPECT("prot_none_read", vmm_check_user_access(0x50003000, 4, false), false);
+        M23A_EXPECT("prot_none_write", vmm_check_user_access(0x50003000, 4, true), false);
+        M23A_EXPECT("lazy_ro_into_prot_none", vmm_check_user_access(0x50002FF0, 32, false), false);
+        M23A_EXPECT("region_supervisor_only", vmm_check_user_access(0x50004000, 4, false), false);
+        M23A_EXPECT("region_degenerate_zero_len", vmm_check_user_access(0x50005000, 1, false), false);
+
+        /* 7. Valid lazy mappings */
+        M23A_EXPECT("lazy_rw_read", vmm_check_user_access(0x50000000, 4, false), true);
+        M23A_EXPECT("lazy_rw_write", vmm_check_user_access(0x50000000, 4, true), true);
+        M23A_EXPECT("lazy_rw_full_span", vmm_check_user_access(0x50000000, 0x2000, true), true);
+        M23A_EXPECT("lazy_rw_into_ro_read", vmm_check_user_access(0x50001FF0, 32, false), true);
+        M23A_EXPECT("lazy_rw_into_ro_write", vmm_check_user_access(0x50001FF0, 32, true), false);
+        M23A_EXPECT("lazy_ro_read", vmm_check_user_access(0x50002000, 4, false), true);
+        M23A_EXPECT("lazy_ro_write", vmm_check_user_access(0x50002000, 4, true), false);
+
+        /* 8. NULL current_thread->process */
+        current_thread->process = NULL;
+        M23A_EXPECT("null_proc_lazy_rejected", vmm_check_user_access(0x50000000, 4, false), false);
+        M23A_EXPECT("null_proc_present_ok", vmm_check_user_access(0x400000, 4, false), true);
+        current_thread->process = proc_a;
+
+        /* 9. copy_from_user / copy_to_user wrappers */
+        uint8_t uacc_tmp[4] = {0};
+        M23A_EXPECT("copy_from_user_overflow", copy_from_user(uacc_tmp, (const void *)0x400500, 0xFFFFFFFF) == -1, true);
+        M23A_EXPECT("copy_to_user_prot_none", copy_to_user((void *)0x50003000, uacc_tmp, 4) == -1, true);
+
+        /* Restore state and reclaim only frames allocated by this test */
+        proc_a->vm_regions = saved_regions;
+        current_thread->process = saved_proc;
+        vmm_unmap(0x402000);
+        vmm_unmap(0x403000);
+        vmm_unmap(0x800000);
+        active_pd[2] = saved_pd2;
+        vmm_invalidate(0x800000);
+        vmm_invalidate(0x801000);
+        if (pt2_allocated_by_test && pt2_phys) {
+            pmm_free_frame(pt2_phys);
+        }
+        pmm_free_frame(p_sup);
+        pmm_free_frame(p_ro);
+        pmm_free_frame(p_pde);
+        } /* end test virtual address availability guard */
+
+        if (m23a_fail == 0) {
+            log_info("M2.3a VMM Access Tests: PASS (%d/%d)", m23a_pass, m23a_pass + m23a_fail);
+        } else {
+            log_error("M2.3a VMM Access Tests: FAIL (%d passed, %d failed)", m23a_pass, m23a_fail);
+        }
+        #undef M23A_EXPECT
+    }
+
     // Continue running using Proc A's address space since it has the kernel mapped!
 
     log_info("Preparing to launch first user process...");

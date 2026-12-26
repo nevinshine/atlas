@@ -199,20 +199,28 @@ bool vmm_is_mapped(uint32_t virt) {
 }
 
 bool vmm_check_user_access(uint32_t virt, size_t size, bool write) {
+    /* Reject kernel-space base addresses even for zero-length checks. */
+    if (virt >= KERNEL_VIRT_BASE) return false;
     if (size == 0) return true;
-    if (virt >= 0xC0000000) return false;
-    
+
+    /* Overflow-safe check that [virt, virt + size) stays strictly below KERNEL_VIRT_BASE. */
+    if (size > KERNEL_VIRT_BASE - virt) return false;
+
     uint32_t start_page = virt & 0xFFFFF000;
-    uint32_t end_page = (virt + size - 1) & 0xFFFFF000;
-    
-    if (end_page < start_page || end_page >= 0xC0000000) return false;
-    
-    for (uint32_t page = start_page; page <= end_page; page += 4096) {
+    uint32_t end_page = (virt + (size - 1)) & 0xFFFFF000;
+
+    for (uint32_t page = start_page; page <= end_page; page += PAGE_SIZE) {
         uint32_t pd_index = page >> 22;
         uint32_t pt_index = (page >> 12) & 0x03FF;
-        
+
         bool present = false;
-        if (page_directory[pd_index] & PAGE_PRESENT) {
+        uint32_t pde = page_directory[pd_index];
+        if (pde & PAGE_PRESENT) {
+            /* On x86, Ring 3 effective permissions require PAGE_USER (and PAGE_WRITE
+             * for writes) at both the PDE and PTE levels. */
+            if (!(pde & PAGE_USER)) return false;
+            if (write && !(pde & PAGE_WRITE)) return false;
+
             uint32_t *pt = (uint32_t *)(0xFFC00000 + (pd_index * 4096));
             uint32_t entry = pt[pt_index];
             if (entry & PAGE_PRESENT) {
@@ -221,16 +229,20 @@ bool vmm_check_user_access(uint32_t virt, size_t size, bool write) {
                 present = true;
             }
         }
-        
+
         if (!present) {
-            // Not present in page tables, check if it's in a valid vm_region for demand paging
+            /* Not present in page tables: validate against vm_regions for lazy mappings. */
             extern thread_t *current_thread;
             if (!current_thread || !current_thread->process) return false;
-            
+
             bool found = false;
             vm_region_t *curr = current_thread->process->vm_regions;
             while (curr) {
-                if (page >= (curr->start & 0xFFFFF000) && page < curr->end) {
+                if (curr->start < curr->end &&
+                    page >= (curr->start & 0xFFFFF000) && page < curr->end) {
+                    /* Reject PROT_NONE (missing PAGE_PRESENT) and non-user regions. */
+                    if (!(curr->flags & PAGE_PRESENT)) return false;
+                    if (!(curr->flags & PAGE_USER)) return false;
                     if (write && !(curr->flags & PAGE_WRITE)) return false;
                     found = true;
                     break;
@@ -240,7 +252,7 @@ bool vmm_check_user_access(uint32_t virt, size_t size, bool write) {
             if (!found) return false;
         }
     }
-    
+
     return true;
 }
 
