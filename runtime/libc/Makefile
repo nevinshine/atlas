@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -m32 -Wall -Wextra -g -Iinclude -I../libatlas/include -I../../include -I../ -ffreestanding -fno-builtin -fPIE -fno-stack-protector
+CFLAGS = -m32 -Wall -Wextra -g -Iinclude -I../libatlas/include -I../../include -I../ -ffreestanding -fno-builtin -fPIE -fno-stack-protector -MMD -MP
 AR = ar
 ARFLAGS = rcs
 
@@ -15,8 +15,11 @@ SRC_PTHREAD = src/pthread/pthread.c src/pthread/mutex.c src/pthread/cond.c
 SRC_MALLOC = src/malloc/malloc.c
 
 OBJ = $(SRC_MEMORY:.c=.o) $(SRC_STRING:.c=.o) $(SRC_CTYPE:.c=.o) $(SRC_STDLIB:.c=.o) $(SRC_ENV:.c=.o) $(SRC_MALLOC:.c=.o) $(SRC_STDIO:.c=.o) $(SRC_FORMAT:.c=.o) $(SRC_THREAD:.c=.o) $(SRC_PTHREAD:.c=.o) libc_init.o
+DEP = $(OBJ:.o=.d)
 
 all: libc.a
+
+-include $(DEP)
 
 libc.a: $(OBJ)
 	$(AR) rcs $@ $^
@@ -25,4 +28,6 @@ libc.a: $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBJ) libc.a
+	rm -f $(OBJ) $(DEP) libc.a
+
+.PHONY: all clean

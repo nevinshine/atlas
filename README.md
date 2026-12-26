@@ -440,26 +440,54 @@ The current project uses a freestanding 32-bit GCC toolchain and GNU assembler.
 
 Required tools include:
 
-- `gcc` with 32-bit compilation support.
-- GNU `as`.
-- GNU `make`.
+- `gcc` with 32-bit compilation support (`-m32`), plus GNU `as`, `ld`, and `ar`.
+- GNU `make` >= 4.3 (grouped target `&:` support).
 - `xxd`.
-- `grub2-mkrescue`.
-- `xorriso`.
+- `grub2-mkrescue` (or `grub-mkrescue`) and `xorriso`.
 - `qemu-system-i386`.
+- `mke2fs`, `debugfs`, and `e2fsck` (`e2fsprogs`) — used by `scripts/build_ext2.sh` to generate and verify the embedded EXT2 image.
+- *(Optional AArch64 bring-up targets only)* `aarch64-linux-gnu-gcc`, `aarch64-linux-gnu-readelf`, `llvm-objcopy`, `clang`, `qemu-system-aarch64`.
 
-The EXT2 image-generation script additionally uses:
+Verify your environment with:
 
-- `dd`
-- `mke2fs`
-- `debugfs`
+```bash
+make check-deps
+```
+
+### Clone & Submodule Initialization
+
+Atlas tracks the Aether dynamic linker (`runtime/ld`) as a pinned Git submodule in `.gitmodules`:
+
+```bash
+git clone https://github.com/nevinshine/atlas.git
+cd atlas
+git submodule update --init runtime/ld
+```
+
+> **Pinned Aether commit:** `runtime/ld` is pinned to `067b86378805edb7dde0a2189e9d3996e73c928d` (published on branch `stabilize/atlas-m1` at `https://github.com/nevinshine/aether.git`). Known deferred Aether limitations:
+> - `host_set_tls_base` (Atlas syscall 15) is not yet wired (`platform_caps.has_tls = false`).
+> - i386 lazy-binding trampoline (`core/trampoline.S`) is `hlt` (unsupported); `R_386_JMP_SLOT` is resolved eagerly at load time (pass 3).
+> - `platform/atlas/main.c` opens `argv[0]` rather than `AT_EXECFN`, and duplicates `platform/linux/main.c`.
+> - ELF32 security/multi-target follow-up hardening is tracked separately from Milestone 1.
+
+To clean only the Aether submodule build outputs separately from the root build:
+
+```bash
+make clean-aether
+```
 
 ### Build
 
 From the repository root:
 
 ```bash
-make
+make -j$(nproc)
+```
+
+For a clean rebuild (`make clean` removes generated `kernel/aether_blob.h`, `aether_bin`, embedded userspace/EXT2 headers, runtime archives, and kernel objects without modifying `runtime/ld` or unrelated files):
+
+```bash
+make clean && make -j$(nproc)
 ```
 
 The root Makefile produces:
@@ -492,23 +520,23 @@ qemu-system-i386 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04
 ```
 
-### Current Build Reproducibility Limitation
+### `libc` Tests
 
-The checked-in root Makefile contains a regeneration rule for `kernel/aether_blob.h` that invokes:
+`runtime/libc/tests/Makefile` explicitly separates two test targets (writing outputs under `build/`, never relying on stale prebuilt binaries):
 
 ```bash
-make -C runtime/ld
+# 1. Host-side smoke tests (native host libc — does NOT validate Atlas i386 libc.a)
+make -C runtime/libc/tests run-host-tests
+
+# 2. Atlas i386 freestanding ELF32 tests (compiles & links against Atlas libc.a + libatlas.a)
+#    Requires -m32 freestanding compiler support. Build success verifies linking only,
+#    NOT runtime execution under Atlas.
+make -C runtime/libc/tests atlas-i386-tests
 ```
 
-However, `runtime/ld/` is not present in the current repository tree.
+### Deterministic EXT2 Image Generation
 
-The generated `kernel/aether_blob.h` is checked into the repository, so a build that can reuse that existing artifact may proceed without invoking the missing loader-build directory.
-
-However, the root `make clean` target deletes `kernel/aether_blob.h`. A subsequent rebuild then attempts to regenerate it from the missing `runtime/ld` directory.
-
-**Consequently, `make clean && make` is not currently a reproducible clean-build procedure.**
-
-The Aether loader build dependency must be restored or the generated-artifact workflow corrected before clean builds can be considered reproducible.
+`scripts/build_ext2.sh` builds the 1 MiB EXT2 image inside an isolated `mktemp -d` directory with `trap` cleanup, fixed UUID and directory hash seed (`00000000-0000-4000-8000-000000000001`), `E2FSPROGS_FAKE_TIME=${SOURCE_DATE_EPOCH:-1700000000}`, and normalized input timestamps, then verifies the image with `e2fsck -fn` before emitting `tests/userspace/ext2_blob.h` atomically.
 
 ---
 

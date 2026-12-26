@@ -20,30 +20,40 @@ SECTIONS
 	.text BLOCK(4K) : AT(ADDR(.text) - KERNEL_VIRT_BASE) ALIGN(4K)
 	{
 		*(.multiboot)
-		*(.text)
+		*(.text .text.*)
 	}
 
 	/* Read-only data. */
 	.rodata BLOCK(4K) : AT(ADDR(.rodata) - KERNEL_VIRT_BASE) ALIGN(4K)
 	{
-		*(.rodata)
+		*(.rodata .rodata.*)
 	}
 
 	/* Read-write data (initialized) */
 	.data BLOCK(4K) : AT(ADDR(.data) - KERNEL_VIRT_BASE) ALIGN(4K)
 	{
-		*(.data)
+		*(.data .data.*)
 	}
 
 	/* Read-write data (uninitialized) and stack */
 	.bss BLOCK(4K) : AT(ADDR(.bss) - KERNEL_VIRT_BASE) ALIGN(4K)
 	{
 		*(COMMON)
-		*(.bss)
+		*(.bss .bss.*)
 	}
 	
 	kernel_end = .;
 
-	/* The compiler may produce other sections, by default it will put them in
-	   a segment with the same name. Simply add stuff here as needed. */
+	/DISCARD/ :
+	{
+		*(.eh_frame)
+		*(.eh_frame_hdr)
+		*(.note.gnu.property)
+		*(.comment)
+	}
 }
+
+ASSERT(SIZEOF(.text) > 0, ".text section is empty")
+ASSERT(_start >= kernel_start && _start < kernel_end, "_start must lie within kernel image")
+ASSERT((kernel_start - KERNEL_VIRT_BASE) == 0x00100000, "kernel must load at physical 1 MiB")
+ASSERT(kernel_end <= 0xC0400000, "kernel exceeds 4 MiB boot page table mapping")
