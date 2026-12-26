@@ -967,6 +967,189 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
         #undef M23A_EXPECT
     }
 
+    // M2.3b: vmm_map() / vmm_protect() / PDE-PTE permission semantics tests
+    {
+        int m23b_pass = 0;
+        int m23b_fail = 0;
+
+        #define M23B_EXPECT(name, expr, expected) do { \
+            bool _got = (expr); \
+            if (_got == (expected)) { \
+                m23b_pass++; \
+            } else { \
+                m23b_fail++; \
+                log_error("M2.3b FAIL: %s (got %d, expected %d)", name, _got, (int)(expected)); \
+            } \
+        } while (0)
+
+        uint32_t *active_pd = (uint32_t *)0xFFFFF000;
+        uint32_t saved_pd2 = active_pd[2];
+        uint32_t saved_pd3 = active_pd[3];
+        uint32_t saved_pd897 = active_pd[0xE0400000 >> 22];
+
+        /* 1. Existing kernel PDEs (heap PD[769] and temp PD[896]) stay supervisor-only */
+        uint32_t heap_pd_idx = 0xC0400000 >> 22;
+        uint32_t temp_pd_idx = 0xE0000000 >> 22;
+        M23B_EXPECT("kernel_heap_pde_present", (active_pd[heap_pd_idx] & PAGE_PRESENT) != 0, true);
+        M23B_EXPECT("kernel_heap_pde_no_user", (active_pd[heap_pd_idx] & PAGE_USER) == 0, true);
+        M23B_EXPECT("kernel_temp_pde_present", (active_pd[temp_pd_idx] & PAGE_PRESENT) != 0, true);
+        M23B_EXPECT("kernel_temp_pde_no_user", (active_pd[temp_pd_idx] & PAGE_USER) == 0, true);
+
+        /* 2. Invalid kernel PAGE_USER request leaves existing PDE and PTE unchanged */
+        uint32_t saved_heap_pde = active_pd[heap_pd_idx];
+        uint32_t *heap_pt = (uint32_t *)(0xFFC00000 + heap_pd_idx * PAGE_SIZE);
+        uint32_t saved_heap_pte = heap_pt[(0xC0400000 >> 12) & 0x03FF];
+        M23B_EXPECT("reject_kernel_map_user_existing",
+                    vmm_map(0xC0400000, saved_heap_pte & 0xFFFFF000, PAGE_PRESENT | PAGE_WRITE | PAGE_USER),
+                    false);
+        M23B_EXPECT("kernel_heap_pde_unchanged", active_pd[heap_pd_idx] == saved_heap_pde, true);
+        M23B_EXPECT("kernel_heap_pte_unchanged", heap_pt[(0xC0400000 >> 12) & 0x03FF] == saved_heap_pte, true);
+        M23B_EXPECT("reject_kernel_protect_user",
+                    vmm_protect(0xC0400000, PAGE_PRESENT | PAGE_WRITE | PAGE_USER),
+                    false);
+        M23B_EXPECT("kernel_heap_pte_unchanged_after_protect",
+                    heap_pt[(0xC0400000 >> 12) & 0x03FF] == saved_heap_pte, true);
+
+        /* Guard fresh user PDEs (PD[2], PD[3]) and vacant kernel PDE (PD[897]) */
+        if ((saved_pd2 & PAGE_PRESENT) || (saved_pd3 & PAGE_PRESENT) || (saved_pd897 & PAGE_PRESENT)) {
+            log_error("M2.3b FAIL: expected PD[2], PD[3], and PD[897] vacant before test");
+            m23b_fail++;
+        } else {
+            phys_addr_t p_a = pmm_alloc_frame();
+            phys_addr_t p_b = pmm_alloc_frame();
+            phys_addr_t p_c = pmm_alloc_frame();
+            phys_addr_t p_d = pmm_alloc_frame();
+            phys_addr_t p_e = pmm_alloc_frame();
+            uint32_t *pt2 = (uint32_t *)(0xFFC00000 + 2 * PAGE_SIZE);
+
+            /* 3. Vacant kernel PAGE_USER request does not allocate a PDE */
+            M23B_EXPECT("reject_kernel_map_user_vacant",
+                        vmm_map(0xE0400000, p_a, PAGE_PRESENT | PAGE_USER), false);
+            M23B_EXPECT("kernel_vacant_pde_unchanged",
+                        active_pd[0xE0400000 >> 22] == saved_pd897, true);
+
+            /* 4. Unaligned virtual/physical addresses and non-present flags rejected */
+            M23B_EXPECT("reject_unaligned_virt",
+                        vmm_map(0x800004, p_a, PAGE_PRESENT | PAGE_USER), false);
+            M23B_EXPECT("reject_unaligned_phys",
+                        vmm_map(0x800000, p_a | 0x4, PAGE_PRESENT | PAGE_USER), false);
+            M23B_EXPECT("reject_non_present_map",
+                        vmm_map(0x800000, p_a, PAGE_USER), false);
+            M23B_EXPECT("pd2_still_empty_after_rejects", active_pd[2] == 0, true);
+            M23B_EXPECT("reject_unaligned_protect",
+                        vmm_protect(0x800004, PAGE_PRESENT | PAGE_USER), false);
+            M23B_EXPECT("reject_non_present_protect",
+                        vmm_protect(0x800000, PAGE_USER), false);
+            M23B_EXPECT("reject_protect_absent_pde",
+                        vmm_protect(0xC00000, PAGE_PRESENT | PAGE_USER), false);
+            M23B_EXPECT("pd3_not_allocated_by_protect", active_pd[3] == 0, true);
+
+            /* 5. Supervisor-only mapping followed by user mapping in same PDE (PD[2]) */
+            M23B_EXPECT("map_sup_in_fresh_pd2",
+                        vmm_map(0x800000, p_a, PAGE_PRESENT | PAGE_WRITE), true);
+            phys_addr_t pt2_phys_a = active_pd[2] & 0xFFFFF000;
+            M23B_EXPECT("pd2_sup_no_user", (active_pd[2] & PAGE_USER) == 0, true);
+            M23B_EXPECT("pd2_sup_has_write", (active_pd[2] & PAGE_WRITE) != 0, true);
+            M23B_EXPECT("pte_sup_no_user", (pt2[0] & PAGE_USER) == 0, true);
+
+            M23B_EXPECT("map_user_ro_same_pd2",
+                        vmm_map(0x801000, p_b, PAGE_PRESENT | PAGE_USER), true);
+            M23B_EXPECT("pd2_upgraded_to_user", (active_pd[2] & PAGE_USER) != 0, true);
+            M23B_EXPECT("pd2_keeps_write", (active_pd[2] & PAGE_WRITE) != 0, true);
+            M23B_EXPECT("pte_sup_remains_sup", (pt2[0] & PAGE_USER) == 0, true);
+            M23B_EXPECT("pte_user_ro_flags", (pt2[1] & VMM_PTE_FLAGS_MASK) == (PAGE_PRESENT | PAGE_USER), true);
+
+            /* 6. User RO followed by user RW in same PDE */
+            M23B_EXPECT("map_user_rw_same_pd2",
+                        vmm_map(0x802000, p_c, PAGE_PRESENT | PAGE_WRITE | PAGE_USER), true);
+            M23B_EXPECT("pte_user_ro_unchanged", (pt2[1] & PAGE_WRITE) == 0, true);
+            M23B_EXPECT("pte_user_rw_writable", (pt2[2] & PAGE_WRITE) != 0, true);
+
+            /* 7. Explicit hardware flag mask strips reserved/software bits */
+            M23B_EXPECT("map_strips_extra_bits",
+                        vmm_map(0x803000, p_d, PAGE_PRESENT | PAGE_USER | 0xF18), true);
+            M23B_EXPECT("pte_extra_bits_cleared", (pt2[3] & 0xFFF) == (PAGE_PRESENT | PAGE_USER), true);
+
+            /* 8. vmm_protect() preserves physical frame and unrelated metadata bits */
+            uint32_t meta_bits = 0x260; /* Accessed (0x20) | Dirty (0x40) | SW bit 9 (0x200) */
+            pt2[1] |= meta_bits;
+            vmm_invalidate(0x801000);
+            M23B_EXPECT("protect_grant_write",
+                        vmm_protect(0x801000, PAGE_PRESENT | PAGE_WRITE | PAGE_USER), true);
+            M23B_EXPECT("protect_preserves_phys", (pt2[1] & 0xFFFFF000) == p_b, true);
+            M23B_EXPECT("protect_preserves_meta_grant", (pt2[1] & meta_bits) == meta_bits, true);
+            M23B_EXPECT("protect_set_write", (pt2[1] & PAGE_WRITE) != 0, true);
+            M23B_EXPECT("protect_revoke_write",
+                        vmm_protect(0x801000, PAGE_PRESENT | PAGE_USER), true);
+            M23B_EXPECT("protect_cleared_write", (pt2[1] & PAGE_WRITE) == 0, true);
+            M23B_EXPECT("protect_preserves_meta_revoke", (pt2[1] & meta_bits) == meta_bits, true);
+            M23B_EXPECT("protect_unmapped_pte_fails",
+                        vmm_protect(0x804000, PAGE_PRESENT | PAGE_USER), false);
+
+            /* 8b. Existing read-only PDE upgraded on writable vmm_map() / vmm_protect() */
+            active_pd[2] &= ~PAGE_WRITE;
+            vmm_invalidate(0x801000);
+            vmm_invalidate(0x802000);
+            vmm_invalidate(0x804000);
+            M23B_EXPECT("ro_pde_map_rw_ok",
+                        vmm_map(0x804000, p_e, PAGE_PRESENT | PAGE_WRITE | PAGE_USER), true);
+            M23B_EXPECT("ro_pde_upgraded_by_map", (active_pd[2] & PAGE_WRITE) != 0, true);
+            M23B_EXPECT("ro_pde_map_new_pte_rw", (pt2[4] & PAGE_WRITE) != 0, true);
+            M23B_EXPECT("ro_pde_map_old_ro_stays_ro", (pt2[1] & PAGE_WRITE) == 0, true);
+
+            active_pd[2] &= ~PAGE_WRITE;
+            vmm_invalidate(0x801000);
+            vmm_invalidate(0x802000);
+            M23B_EXPECT("ro_pde_protect_rw_ok",
+                        vmm_protect(0x802000, PAGE_PRESENT | PAGE_WRITE | PAGE_USER), true);
+            M23B_EXPECT("ro_pde_upgraded_by_protect", (active_pd[2] & PAGE_WRITE) != 0, true);
+            M23B_EXPECT("ro_pde_protect_pte_rw", (pt2[2] & PAGE_WRITE) != 0, true);
+            M23B_EXPECT("ro_pde_protect_old_ro_stays_ro", (pt2[1] & PAGE_WRITE) == 0, true);
+            M23B_EXPECT("protect_ro_keeps_pde_write",
+                        vmm_protect(0x802000, PAGE_PRESENT | PAGE_USER) &&
+                        ((active_pd[2] & PAGE_WRITE) != 0), true);
+
+            /* 9. New recursive PT mapping invalidates stale recursive TLB entry */
+            pt2[511] = 0xDEADBEEF;
+            volatile uint32_t warm = pt2[0];
+            (void)warm;
+            /* Drop PD[2] WITHOUT invalidating 0xFFC02000 to simulate stale recursive TLB */
+            active_pd[2] = 0;
+            M23B_EXPECT("remap_after_stale_recursive_tlb",
+                        vmm_map(0x800000, p_b, PAGE_PRESENT | PAGE_WRITE), true);
+            phys_addr_t pt2_phys_b = active_pd[2] & 0xFFFFF000;
+            /* Full CR3 reload guarantees reading actual RAM of pt2_phys_b */
+            vmm_switch_directory(proc_a->address_space->page_directory);
+            M23B_EXPECT("stale_tlb_new_pt_maps_pb", (pt2[0] & 0xFFFFF000) == p_b, true);
+            M23B_EXPECT("stale_tlb_new_pt_zeroed", pt2[511] == 0, true);
+
+            /* Restore original PDEs and reclaim only frames allocated by this test */
+            vmm_unmap(0x800000);
+            active_pd[2] = saved_pd2;
+            active_pd[3] = saved_pd3;
+            vmm_invalidate(0x800000);
+            vmm_invalidate(0x801000);
+            vmm_invalidate(0x802000);
+            vmm_invalidate(0x803000);
+            vmm_invalidate(0x804000);
+            vmm_invalidate(0xFFC02000);
+            if (pt2_phys_a) pmm_free_frame(pt2_phys_a);
+            if (pt2_phys_b && pt2_phys_b != pt2_phys_a) pmm_free_frame(pt2_phys_b);
+            pmm_free_frame(p_a);
+            pmm_free_frame(p_b);
+            pmm_free_frame(p_c);
+            pmm_free_frame(p_d);
+            pmm_free_frame(p_e);
+        }
+
+        if (m23b_fail == 0) {
+            log_info("M2.3b VMM Map/Protect Tests: PASS (%d/%d)", m23b_pass, m23b_pass + m23b_fail);
+        } else {
+            log_error("M2.3b VMM Map/Protect Tests: FAIL (%d passed, %d failed)", m23b_pass, m23b_fail);
+        }
+        #undef M23B_EXPECT
+    }
+
     // Continue running using Proc A's address space since it has the kernel mapped!
 
     log_info("Preparing to launch first user process...");

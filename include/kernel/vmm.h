@@ -15,8 +15,25 @@
 #define PAGE_WRITE    0x02
 #define PAGE_USER     0x04
 
+/* Hardware permission bits controllable via vmm_map() / vmm_protect().
+ * Software-available PTE bits (9-11) are excluded and reserved for later
+ * subphases (e.g., M2.3e COW metadata). */
+#define VMM_PTE_PERM_MASK  (PAGE_WRITE | PAGE_USER)
+#define VMM_PTE_FLAGS_MASK (PAGE_PRESENT | VMM_PTE_PERM_MASK)
+
 void vmm_init(void);
-void vmm_map(uint32_t virt, uint32_t phys, uint32_t flags);
+
+/* Install a present, page-aligned mapping virt -> phys.
+ * Rejects unaligned addresses, kernel-range PAGE_USER requests, and non-present
+ * flags. Caller retains ownership of any replaced physical frame. */
+bool vmm_map(uint32_t virt, uint32_t phys, uint32_t flags);
+
+/* Change only PAGE_WRITE / PAGE_USER on an existing present mapping, preserving
+ * the physical frame address and unrelated hardware/software PTE bits. Never
+ * allocates a missing page table. Rejects unaligned addresses, kernel-range
+ * PAGE_USER escalation, and non-present (PROT_NONE) transitions (deferred to M2.2). */
+bool vmm_protect(uint32_t virt, uint32_t flags);
+
 void vmm_unmap(uint32_t virt);
 uint32_t vmm_translate(uint32_t virt);
 bool vmm_is_mapped(uint32_t virt);

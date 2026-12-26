@@ -31,11 +31,21 @@ static void page_fault_handler(registers_t *regs) {
                     uint32_t page_aligned = faulting_address & 0xFFFFF000;
                     
                     if (!present) {
+                        /* Do not demand-page PROT_NONE or non-user regions; let the
+                         * normal fault path terminate the offending process.
+                         * Note: mprotect(PROT_NONE) on already-present mappings remains
+                         * deferred until M2.2. */
+                        if (!(curr->flags & PAGE_PRESENT)) break;
+                        if (us && !(curr->flags & PAGE_USER)) break;
+
                         // Demand Paging
                         phys_addr_t paddr = pmm_alloc_frame();
                         if (!paddr) panic("Out of memory during demand paging!");
-                        
-                        vmm_map(page_aligned, paddr, curr->flags);
+
+                        if (!vmm_map(page_aligned, paddr, curr->flags)) {
+                            pmm_free_frame(paddr);
+                            break;
+                        }
                         memset((void *)page_aligned, 0, PAGE_SIZE);
                         
                         if (curr->file && curr->file->node && curr->file->node->ops->read) {
@@ -141,24 +151,117 @@ void vmm_invalidate(uint32_t virt) {
     __asm__ volatile("invlpg (%0)" ::"r" (virt) : "memory");
 }
 
-void vmm_map(uint32_t virt, uint32_t phys, uint32_t flags) {
+bool vmm_map(uint32_t virt, uint32_t phys, uint32_t flags) {
+    /* Require explicit page alignment; never silently round down. */
+    if ((virt & (PAGE_SIZE - 1)) != 0 || (phys & (PAGE_SIZE - 1)) != 0) {
+        return false;
+    }
+
+    /* Fail closed on attempts to grant user access to kernel virtual addresses. */
+    if (virt >= KERNEL_VIRT_BASE && (flags & PAGE_USER)) {
+        return false;
+    }
+
+    /* vmm_map() installs present mappings only; PROT_NONE is deferred to M2.2. */
+    if (!(flags & PAGE_PRESENT)) {
+        return false;
+    }
+
     uint32_t pd_index = virt >> 22;
     uint32_t pt_index = (virt >> 12) & 0x03FF;
+    uint32_t pt_virtual_addr = 0xFFC00000 + (pd_index * PAGE_SIZE);
+    uint32_t *pt = (uint32_t *)pt_virtual_addr;
 
     if (!(page_directory[pd_index] & PAGE_PRESENT)) {
         // Allocate a new page table
         phys_addr_t new_table_phys = pmm_alloc_frame();
-        page_directory[pd_index] = new_table_phys | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-        
-        // Clear the new page table
-        uint32_t *pt = (uint32_t *)(0xFFC00000 + (pd_index * 4096));
-        memset(pt, 0, 4096);
+        if (!new_table_phys) {
+            return false;
+        }
+
+        uint32_t pde_flags = PAGE_PRESENT | PAGE_WRITE;
+        if (virt < KERNEL_VIRT_BASE && (flags & PAGE_USER)) {
+            pde_flags |= PAGE_USER;
+        }
+        page_directory[pd_index] = new_table_phys | pde_flags;
+
+        /* Invalidate recursive PT slot before touching/zeroing the new page table. */
+        vmm_invalidate(pt_virtual_addr);
+        memset(pt, 0, PAGE_SIZE);
+    } else {
+        bool pde_changed = false;
+        if (virt < KERNEL_VIRT_BASE && (flags & PAGE_USER) &&
+            !(page_directory[pd_index] & PAGE_USER)) {
+            /* Upgrade an existing user-range PDE when a later user mapping shares it. */
+            page_directory[pd_index] |= PAGE_USER;
+            pde_changed = true;
+        }
+        if ((flags & PAGE_WRITE) && !(page_directory[pd_index] & PAGE_WRITE)) {
+            /* Upgrade an existing PDE when a writable mapping shares it; never clear
+             * PDE PAGE_WRITE when protecting an individual page read-only. */
+            page_directory[pd_index] |= PAGE_WRITE;
+            pde_changed = true;
+        }
+        if (pde_changed) {
+            vmm_invalidate(pt_virtual_addr);
+        }
     }
 
-    uint32_t pt_virtual_addr = 0xFFC00000 + (pd_index * 4096);
-    uint32_t *pt = (uint32_t *)pt_virtual_addr;
-    pt[pt_index] = (phys & 0xFFFFF000) | (flags & 0xFFF) | PAGE_PRESENT;
+    pt[pt_index] = phys | (flags & VMM_PTE_PERM_MASK) | PAGE_PRESENT;
     vmm_invalidate(virt);
+    return true;
+}
+
+bool vmm_protect(uint32_t virt, uint32_t flags) {
+    /* Require explicit page alignment. */
+    if ((virt & (PAGE_SIZE - 1)) != 0) {
+        return false;
+    }
+
+    /* Fail closed on attempts to grant user access to kernel virtual addresses. */
+    if (virt >= KERNEL_VIRT_BASE && (flags & PAGE_USER)) {
+        return false;
+    }
+
+    /* Non-present (PROT_NONE) transitions are deferred to M2.2. */
+    if (!(flags & PAGE_PRESENT)) {
+        return false;
+    }
+
+    uint32_t pd_index = virt >> 22;
+    if (!(page_directory[pd_index] & PAGE_PRESENT)) {
+        return false;
+    }
+
+    uint32_t pt_index = (virt >> 12) & 0x03FF;
+    uint32_t pt_virtual_addr = 0xFFC00000 + (pd_index * PAGE_SIZE);
+    uint32_t *pt = (uint32_t *)pt_virtual_addr;
+    uint32_t entry = pt[pt_index];
+
+    if (!(entry & PAGE_PRESENT)) {
+        return false;
+    }
+
+    {
+        bool pde_changed = false;
+        if (virt < KERNEL_VIRT_BASE && (flags & PAGE_USER) &&
+            !(page_directory[pd_index] & PAGE_USER)) {
+            page_directory[pd_index] |= PAGE_USER;
+            pde_changed = true;
+        }
+        if ((flags & PAGE_WRITE) && !(page_directory[pd_index] & PAGE_WRITE)) {
+            page_directory[pd_index] |= PAGE_WRITE;
+            pde_changed = true;
+        }
+        if (pde_changed) {
+            vmm_invalidate(pt_virtual_addr);
+        }
+    }
+
+    /* Preserve the physical frame address and all unrelated hardware/software bits. */
+    pt[pt_index] = (entry & ~VMM_PTE_PERM_MASK) | (flags & VMM_PTE_PERM_MASK);
+    vmm_invalidate(virt);
+    return true;
 }
 
 void vmm_unmap(uint32_t virt) {
