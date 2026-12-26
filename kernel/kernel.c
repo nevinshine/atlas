@@ -1407,6 +1407,189 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
         #undef M23DA_EXPECT
     }
 
+    // M2.3d-b: Temporary mapping slot locking, cleanup, and IF-preservation tests
+    {
+        int m23db_pass = 0;
+        int m23db_fail = 0;
+
+        #define M23DB_EXPECT(name, expr, expected) do { \
+            bool _got = (expr); \
+            if (_got == (expected)) { \
+                m23db_pass++; \
+            } else { \
+                m23db_fail++; \
+                log_error("M2.3d-b FAIL: %s (got %d, expected %d)", name, _got, (int)(expected)); \
+            } \
+        } while (0)
+
+        static const uint32_t temp_slots[5] = {
+            0xE0000000, 0xE0001000, 0xE0002000, 0xE0003000, 0xE0004000
+        };
+        uint32_t baseline_free = pmm_get_free_frames();
+
+        /* Helper lambda-style read of current EFLAGS.IF */
+        uint32_t eflags_before;
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_before));
+        bool if_before = (eflags_before & 0x200) != 0;
+
+        /* 1. vmm_clone_directory() + vmm_destroy_directory() leave all 5 slots unmapped & IF intact */
+        uint32_t *cloned_k = vmm_clone_directory();
+        uint32_t eflags_after;
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_after));
+        M23DB_EXPECT("clone_dir_ok", cloned_k != NULL, true);
+        M23DB_EXPECT("clone_dir_preserves_if", ((eflags_after & 0x200) != 0) == if_before, true);
+        bool slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_clone_dir", slots_clean, true);
+
+        M23DB_EXPECT("sync_kernel_pdes_ok", vmm_sync_kernel_pdes((phys_addr_t)cloned_k), true);
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_after));
+        M23DB_EXPECT("sync_preserves_if", ((eflags_after & 0x200) != 0) == if_before, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_sync", slots_clean, true);
+
+        if (!vmm_destroy_directory(cloned_k)) {
+            m23db_fail++;
+            log_error("M2.3d-b FAIL: destroy_cloned_k returned false");
+        }
+        __asm__ volatile("pushf; pop %0" : "=r"(eflags_after));
+        M23DB_EXPECT("destroy_preserves_if", ((eflags_after & 0x200) != 0) == if_before, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_destroy", slots_clean, true);
+        M23DB_EXPECT("m23db_clone_dir_no_leak", pmm_get_free_frames() == baseline_free, true);
+
+        /* 2. Clone + destroy full user address space (exercises 0xE0002000 & 0xE0003000) */
+        phys_addr_t p400 = vmm_translate(0x400000) & 0xFFFFF000;
+        uint32_t rc_before = pmm_get_refcount(p400);
+        uint32_t *pt1 = (uint32_t *)(0xFFC00000 + 1 * PAGE_SIZE);
+        uint32_t saved_pte400 = pt1[0];
+        uint32_t *cloned_as = vmm_clone_address_space();
+        M23DB_EXPECT("clone_as_ok", cloned_as != NULL, true);
+        M23DB_EXPECT("clone_as_bumps_refcount", pmm_get_refcount(p400) == rc_before + 1, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_clone_as", slots_clean, true);
+        if (!vmm_destroy_directory(cloned_as)) {
+            m23db_fail++;
+            log_error("M2.3d-b FAIL: destroy_cloned_as returned false");
+        }
+        /* Restore parent 0x400000 PTE write bit (single owner again after test destroy) */
+        if ((saved_pte400 & PAGE_WRITE) && pmm_get_refcount(p400) == 1) {
+            vmm_protect(0x400000, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+        }
+        M23DB_EXPECT("destroy_as_restores_refcount", pmm_get_refcount(p400) == rc_before, true);
+        M23DB_EXPECT("m23db_clone_as_no_leak", pmm_get_free_frames() == baseline_free, true);
+        slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DB_EXPECT("slots_clean_after_destroy_as", slots_clean, true);
+
+        if (m23db_fail == 0) {
+            log_info("M2.3d-b Temp Slot Locking Tests: PASS (%d/%d)", m23db_pass, m23db_pass + m23db_fail);
+        } else {
+            log_error("M2.3d-b Temp Slot Locking Tests: FAIL (%d passed, %d failed)", m23db_pass, m23db_fail);
+        }
+        #undef M23DB_EXPECT
+    }
+
+    // M2.3d-c: Active-CR3, kernel-PD, and invalid-directory destruction protection tests
+    {
+        int m23dc_pass = 0;
+        int m23dc_fail = 0;
+
+        #define M23DC_EXPECT(name, expr, expected) do {             bool _got = (expr);             if (_got == (expected)) {                 m23dc_pass++;             } else {                 m23dc_fail++;                 log_error("M2.3d-c FAIL: %s (got %d, expected %d)", name, _got, (int)(expected));             }         } while (0)
+
+        static const uint32_t temp_slots[5] = {
+            0xE0000000, 0xE0001000, 0xE0002000, 0xE0003000, 0xE0004000
+        };
+        uint32_t baseline_free = pmm_get_free_frames();
+        phys_addr_t orig_cr3 = vmm_get_current_cr3() & 0xFFFFF000;
+        phys_addr_t kdir_phys = VIRT_TO_PHYS(vmm_get_kernel_directory());
+
+        /* 1. Reject NULL, unaligned, out-of-range invalid, and canonical kernel PD */
+        M23DC_EXPECT("reject_null_dir", vmm_destroy_directory(NULL), false);
+        M23DC_EXPECT("reject_unaligned_dir", vmm_destroy_directory((uint32_t *)(orig_cr3 | 0x123)), false);
+        M23DC_EXPECT("reject_oob_invalid_dir", vmm_destroy_directory((uint32_t *)0xFFFFF000), false);
+        M23DC_EXPECT("reject_kernel_pd", vmm_destroy_directory((uint32_t *)kdir_phys), false);
+
+        /* 2. Reject destroying the currently active CR3; CR3 stays unchanged */
+        M23DC_EXPECT("reject_active_cr3", vmm_destroy_directory((uint32_t *)orig_cr3), false);
+        M23DC_EXPECT("active_cr3_unchanged", (vmm_get_current_cr3() & 0xFFFFF000) == orig_cr3, true);
+
+        /* 3. Active directory remains functional after rejected destruction */
+        phys_addr_t p400_orig = vmm_translate(0x400000) & 0xFFFFF000;
+        volatile uint32_t *u400 = (volatile uint32_t *)0x400000;
+        uint32_t saved_u400 = *u400;
+        *u400 = 0xC3D3C3D3;
+        bool active_rw_ok = (p400_orig != 0) && (*u400 == 0xC3D3C3D3);
+        *u400 = saved_u400;
+        M23DC_EXPECT("active_dir_still_functional", active_rw_ok, true);
+        M23DC_EXPECT("no_frame_drift_after_rejects", pmm_get_free_frames() == baseline_free, true);
+
+        /* 4. Destroy an inactive allocated directory succeeds and reclaims frames */
+        uint32_t *inactive_dir = vmm_clone_directory();
+        M23DC_EXPECT("alloc_inactive_dir", inactive_dir != NULL, true);
+        M23DC_EXPECT("destroy_inactive_dir_ok", vmm_destroy_directory(inactive_dir), true);
+        M23DC_EXPECT("inactive_dir_reclaimed", pmm_get_free_frames() == baseline_free, true);
+
+        /* 5. Repeated destruction is rejected safely without double-free */
+        M23DC_EXPECT("repeat_destroy_rejected", vmm_destroy_directory(inactive_dir), false);
+        M23DC_EXPECT("repeat_destroy_no_drift", pmm_get_free_frames() == baseline_free, true);
+
+        /* 6. Switch to cloned AS: reject while active, stay usable, switch away, reclaim */
+        uint32_t rc_before = pmm_get_refcount(p400_orig);
+        uint32_t *pt1 = (uint32_t *)(0xFFC00000 + 1 * PAGE_SIZE);
+        uint32_t saved_pte400 = pt1[0];
+        uint32_t *temp_as = vmm_clone_address_space();
+        M23DC_EXPECT("clone_temp_as_ok", temp_as != NULL, true);
+        if (temp_as) {
+            vmm_switch_directory(temp_as);
+            M23DC_EXPECT("switched_to_temp_as",
+                         (vmm_get_current_cr3() & 0xFFFFF000) == (phys_addr_t)temp_as, true);
+            M23DC_EXPECT("reject_temp_as_while_active", vmm_destroy_directory(temp_as), false);
+            M23DC_EXPECT("temp_as_cr3_unchanged",
+                         (vmm_get_current_cr3() & 0xFFFFF000) == (phys_addr_t)temp_as, true);
+            M23DC_EXPECT("temp_as_still_readable",
+                         (vmm_translate(0x400000) & 0xFFFFF000) == p400_orig && *u400 == saved_u400, true);
+
+            vmm_switch_directory((uint32_t *)orig_cr3);
+            M23DC_EXPECT("switched_back_to_orig",
+                         (vmm_get_current_cr3() & 0xFFFFF000) == orig_cr3, true);
+            M23DC_EXPECT("destroy_temp_as_after_switch", vmm_destroy_directory(temp_as), true);
+            if ((saved_pte400 & PAGE_WRITE) && pmm_get_refcount(p400_orig) == 1) {
+                vmm_protect(0x400000, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+            }
+            M23DC_EXPECT("temp_as_reclaimed_frames",
+                         pmm_get_free_frames() == baseline_free && pmm_get_refcount(p400_orig) == rc_before, true);
+            M23DC_EXPECT("repeat_destroy_temp_as_rejected", vmm_destroy_directory(temp_as), false);
+            M23DC_EXPECT("temp_as_repeat_no_drift", pmm_get_free_frames() == baseline_free, true);
+        }
+
+        bool slots_clean = true;
+        for (int i = 0; i < 5; i++) {
+            if (vmm_is_mapped(temp_slots[i])) slots_clean = false;
+        }
+        M23DC_EXPECT("slots_clean_after_m23dc", slots_clean, true);
+
+        if (m23dc_fail == 0) {
+            log_info("M2.3d-c Active-CR3 Protection Tests: PASS (%d/%d)", m23dc_pass, m23dc_pass + m23dc_fail);
+        } else {
+            log_error("M2.3d-c Active-CR3 Protection Tests: FAIL (%d passed, %d failed)", m23dc_pass, m23dc_fail);
+        }
+        #undef M23DC_EXPECT
+    }
+
     // Continue running using Proc A's address space since it has the kernel mapped!
 
     log_info("Preparing to launch first user process...");

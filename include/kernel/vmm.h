@@ -42,7 +42,12 @@ bool vmm_check_user_access(uint32_t virt, size_t size, bool write);
 void vmm_invalidate(uint32_t virt);
 uint32_t *vmm_clone_directory(void);
 uint32_t *vmm_clone_address_space(void);
-void vmm_destroy_directory(uint32_t *phys_dir);
+/* Destroy an inactive, owned page directory along with its user page tables and
+ * frame references. Returns false (without modifying CR3, temp slots, or PMM
+ * state) if phys_dir is NULL, unaligned, invalid/unowned/already freed, the
+ * canonical kernel page directory, or the currently active CR3.
+ * Internal temporary-slot mapping failures panic explicitly after unlocking. */
+bool vmm_destroy_directory(uint32_t *phys_dir);
 void vmm_switch_directory(uint32_t *phys_dir);
 
 /* Physical CR3 value currently loaded in the CPU (never cast to a dereferenceable
