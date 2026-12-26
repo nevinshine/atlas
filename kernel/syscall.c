@@ -355,14 +355,21 @@ static int sys_brk(registers_t *regs) {
     if (new_page_end > old_page_end) {
         // Grow heap: map new pages
         uint32_t num_pages = (new_page_end - old_page_end) / PAGE_SIZE;
+        uint32_t mapped = 0;
         for (uint32_t i = 0; i < num_pages; i++) {
             phys_addr_t paddr = pmm_alloc_frame();
-            if (!paddr) {
+            if (!paddr || !vmm_map(old_page_end + i * PAGE_SIZE, paddr, PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) {
+                if (paddr) pmm_free_frame(paddr);
+                for (uint32_t k = 0; k < mapped; k++) {
+                    uint32_t v = old_page_end + k * PAGE_SIZE;
+                    phys_addr_t prev = vmm_translate(v) & 0xFFFFF000;
+                    vmm_unmap(v);
+                    if (prev) pmm_free_frame(prev);
+                }
                 log_error("sys_brk: out of memory allocating frame");
-                // Note: a robust implementation would rollback the mapped pages here
                 return -1;
             }
-            vmm_map(old_page_end + i * PAGE_SIZE, paddr, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+            mapped++;
         }
     } else if (new_page_end < old_page_end) {
         // Shrink heap: unmap pages
