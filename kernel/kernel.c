@@ -1306,6 +1306,107 @@ void kernel_main(multiboot_info_t* mbd, uint32_t magic) {
         #undef M23C_EXPECT
     }
 
+    // M2.3d-a: Canonical kernel page directory and PDE reconciliation tests
+    {
+        int m23da_pass = 0;
+        int m23da_fail = 0;
+
+        #define M23DA_EXPECT(name, expr, expected) do { \
+            bool _got = (expr); \
+            if (_got == (expected)) { \
+                m23da_pass++; \
+            } else { \
+                m23da_fail++; \
+                log_error("M2.3d-a FAIL: %s (got %d, expected %d)", name, _got, (int)(expected)); \
+            } \
+        } while (0)
+
+        uint32_t *kdir = vmm_get_kernel_directory();
+        phys_addr_t kdir_phys = VIRT_TO_PHYS(kdir);
+        phys_addr_t proc_a_phys = (phys_addr_t)proc_a->address_space->page_directory;
+        phys_addr_t proc_b_phys = (phys_addr_t)proc_b->address_space->page_directory;
+
+        /* 1. Physical CR3 vs higher-half virtual kernel directory separation */
+        M23DA_EXPECT("kdir_is_higher_half_va", (uintptr_t)kdir >= KERNEL_VIRT_BASE, true);
+        M23DA_EXPECT("current_cr3_matches_proc_a", vmm_get_current_cr3() == proc_a_phys, true);
+        M23DA_EXPECT("kdir_phys_distinct_from_proc_a", kdir_phys != proc_a_phys, true);
+        M23DA_EXPECT("kdir_has_heap_pde", (kdir[0xC0400000 >> 22] & PAGE_PRESENT) != 0, true);
+        M23DA_EXPECT("kdir_has_temp_pde", (kdir[0xE0000000 >> 22] & PAGE_PRESENT) != 0, true);
+
+        /* 2. Switch to canonical kernel CR3 and back to proc_a */
+        vmm_switch_directory((uint32_t *)kdir_phys);
+        M23DA_EXPECT("switched_to_kdir_cr3", vmm_get_current_cr3() == kdir_phys, true);
+        vmm_switch_directory((uint32_t *)proc_a_phys);
+        M23DA_EXPECT("switched_back_to_proc_a", vmm_get_current_cr3() == proc_a_phys, true);
+
+        /* 3. Kernel PDE creation updates canonical directory and reconciles stale entry in proc_b */
+        uint32_t test_idx = 0xE0400000 >> 22; /* PD[897] */
+        uint32_t *active_pd = (uint32_t *)0xFFFFF000;
+        if ((active_pd[test_idx] & PAGE_PRESENT) || (kdir[test_idx] & PAGE_PRESENT)) {
+            log_error("M2.3d-a FAIL: PD[897] unexpectedly occupied before test");
+            m23da_fail++;
+        } else {
+            uint32_t baseline_free = pmm_get_free_frames();
+            phys_addr_t p_ktest = pmm_alloc_frame();
+            M23DA_EXPECT("ktest_frame_alloc", p_ktest != 0, true);
+
+            /* Plant a stale non-zero kernel PDE in proc_b before creating the real one */
+            uint32_t slot = 0xE0000000;
+            bool mapped_b = vmm_map(slot, proc_b_phys, PAGE_PRESENT | PAGE_WRITE);
+            M23DA_EXPECT("temp_map_proc_b_ok", mapped_b, true);
+            if (mapped_b) {
+                uint32_t *b_dir = (uint32_t *)slot;
+                b_dir[test_idx] = 0xDEADB000 | PAGE_PRESENT | PAGE_WRITE;
+                vmm_unmap(slot);
+            }
+
+            /* Create real kernel PDE in proc_a; must propagate to boot_page_directory */
+            M23DA_EXPECT("create_kernel_pde_in_proc_a",
+                         vmm_map(0xE0400000, p_ktest, PAGE_PRESENT | PAGE_WRITE), true);
+            uint32_t pde_sig_mask = 0xFFFFF000 | VMM_PTE_FLAGS_MASK; /* ignore CPU-set A/D bits */
+            uint32_t real_pde = active_pd[test_idx];
+            phys_addr_t real_pt_phys = real_pde & 0xFFFFF000;
+            M23DA_EXPECT("canonical_kdir_updated",
+                         (kdir[test_idx] & pde_sig_mask) == (real_pde & pde_sig_mask), true);
+            M23DA_EXPECT("canonical_kdir_no_user", (kdir[test_idx] & PAGE_USER) == 0, true);
+
+            /* Switch to proc_b: stale PD[897] must be reconciled, PD[1023] & user PD[1] preserved */
+            vmm_switch_directory((uint32_t *)proc_b_phys);
+            M23DA_EXPECT("proc_b_cr3_active", vmm_get_current_cr3() == proc_b_phys, true);
+            M23DA_EXPECT("proc_b_stale_pde_reconciled",
+                         (active_pd[test_idx] & pde_sig_mask) == (real_pde & pde_sig_mask), true);
+            M23DA_EXPECT("proc_b_recursive_pde_preserved",
+                         (active_pd[1023] & pde_sig_mask) == (proc_b_phys | PAGE_PRESENT | PAGE_WRITE), true);
+            M23DA_EXPECT("proc_b_user_mem_preserved", *(volatile uint32_t *)0x400000 == 99, true);
+
+            /* Clear test kernel PDE from canonical kdir first, then sync back into proc_a & proc_b */
+            vmm_unmap(0xE0400000);
+            kdir[test_idx] = 0;
+            active_pd[test_idx] = 0;
+            vmm_invalidate(0xE0400000);
+            vmm_invalidate(0xFFC00000 + test_idx * PAGE_SIZE);
+
+            vmm_switch_directory((uint32_t *)proc_a_phys);
+            M23DA_EXPECT("proc_a_stale_pde_cleared_on_sync", active_pd[test_idx] == 0, true);
+            M23DA_EXPECT("proc_a_recursive_pde_preserved",
+                         (active_pd[1023] & pde_sig_mask) == (proc_a_phys | PAGE_PRESENT | PAGE_WRITE), true);
+            M23DA_EXPECT("proc_a_user_mem_preserved", *(volatile uint32_t *)0x400000 == 42, true);
+            vmm_invalidate(0xE0400000);
+            vmm_invalidate(0xFFC00000 + test_idx * PAGE_SIZE);
+
+            pmm_free_frame(real_pt_phys);
+            pmm_free_frame(p_ktest);
+            M23DA_EXPECT("m23da_no_frame_leak", pmm_get_free_frames() == baseline_free, true);
+        }
+
+        if (m23da_fail == 0) {
+            log_info("M2.3d-a Canonical Kernel PD Tests: PASS (%d/%d)", m23da_pass, m23da_pass + m23da_fail);
+        } else {
+            log_error("M2.3d-a Canonical Kernel PD Tests: FAIL (%d passed, %d failed)", m23da_pass, m23da_fail);
+        }
+        #undef M23DA_EXPECT
+    }
+
     // Continue running using Proc A's address space since it has the kernel mapped!
 
     log_info("Preparing to launch first user process...");
