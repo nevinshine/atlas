@@ -10,6 +10,23 @@
 static uint32_t *const page_directory = (uint32_t *)0xFFFFF000;
 static uint32_t *const page_tables = (uint32_t *)0xFFC00000;
 
+/* Canonical kernel page directory defined in kernel/boot.s (higher-half VA). */
+extern uint32_t boot_page_directory[1024];
+
+#define VMM_KERNEL_PDE_START 768
+#define VMM_KERNEL_PDE_END   1023 /* exclusive: PDE 1023 is each AS's recursive entry */
+#define VMM_TEMP_SYNC_SLOT   0xE0004000
+
+phys_addr_t vmm_get_current_cr3(void) {
+    phys_addr_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    return cr3;
+}
+
+uint32_t *vmm_get_kernel_directory(void) {
+    return boot_page_directory;
+}
+
 static void page_fault_handler(registers_t *regs) {
     uint32_t faulting_address;
     __asm__ volatile("mov %%cr2, %0" : "=r" (faulting_address));
@@ -207,6 +224,9 @@ bool vmm_map(uint32_t virt, uint32_t phys, uint32_t flags) {
             pde_flags |= PAGE_USER;
         }
         page_directory[pd_index] = new_table_phys | pde_flags;
+        if (virt >= KERNEL_VIRT_BASE && pd_index < VMM_KERNEL_PDE_END) {
+            boot_page_directory[pd_index] = page_directory[pd_index];
+        }
 
         /* Invalidate recursive PT slot before touching/zeroing the new page table. */
         vmm_invalidate(pt_virtual_addr);
@@ -226,6 +246,9 @@ bool vmm_map(uint32_t virt, uint32_t phys, uint32_t flags) {
             pde_changed = true;
         }
         if (pde_changed) {
+            if (virt >= KERNEL_VIRT_BASE && pd_index < VMM_KERNEL_PDE_END) {
+                boot_page_directory[pd_index] = page_directory[pd_index];
+            }
             vmm_invalidate(pt_virtual_addr);
         }
     }
@@ -277,6 +300,9 @@ bool vmm_protect(uint32_t virt, uint32_t flags) {
             pde_changed = true;
         }
         if (pde_changed) {
+            if (virt >= KERNEL_VIRT_BASE && pd_index < VMM_KERNEL_PDE_END) {
+                boot_page_directory[pd_index] = page_directory[pd_index];
+            }
             vmm_invalidate(pt_virtual_addr);
         }
     }
@@ -398,9 +424,9 @@ uint32_t *vmm_clone_directory(void) {
     uint32_t *new_dir = (uint32_t *)temp_virt;
     memset(new_dir, 0, 4096);
     
-    // Link kernel page tables (768 to 1023)
-    for (int i = 768; i < 1023; i++) {
-        new_dir[i] = page_directory[i];
+    // Link canonical kernel page tables (768 to 1022)
+    for (int i = VMM_KERNEL_PDE_START; i < VMM_KERNEL_PDE_END; i++) {
+        new_dir[i] = boot_page_directory[i];
     }
     
     // Recursive mapping for the new directory itself
@@ -423,9 +449,9 @@ uint32_t *vmm_clone_address_space(void) {
     uint32_t *new_dir = (uint32_t *)temp_virt;
     memset(new_dir, 0, 4096);
     
-    // Copy kernel PDEs (768 to 1023)
-    for (int i = 768; i < 1023; i++) {
-        new_dir[i] = page_directory[i];
+    // Copy canonical kernel PDEs (768 to 1022)
+    for (int i = VMM_KERNEL_PDE_START; i < VMM_KERNEL_PDE_END; i++) {
+        new_dir[i] = boot_page_directory[i];
     }
     
     // Recursive mapping
@@ -524,6 +550,41 @@ void vmm_destroy_directory(uint32_t *phys_dir) {
     pmm_free_frame((phys_addr_t)phys_dir);
 }
 
+bool vmm_sync_kernel_pdes(phys_addr_t target_phys_dir) {
+    if (target_phys_dir == 0 || (target_phys_dir & (PAGE_SIZE - 1)) != 0) {
+        return false;
+    }
+
+    phys_addr_t kernel_phys = VIRT_TO_PHYS(boot_page_directory);
+    if (target_phys_dir == kernel_phys) {
+        return true;
+    }
+
+    /* Map target directory using a dedicated slot (locked under vmm_temp_lock in M2.3d-b). */
+    if (!vmm_map(VMM_TEMP_SYNC_SLOT, target_phys_dir, PAGE_PRESENT | PAGE_WRITE)) {
+        return false;
+    }
+
+    uint32_t *target_dir = (uint32_t *)VMM_TEMP_SYNC_SLOT;
+    /* Reconcile all kernel PDEs (768..1022), overwriting stale entries too.
+     * Preserve target_dir[0..767] (user) and target_dir[1023] (recursive). */
+    for (int i = VMM_KERNEL_PDE_START; i < VMM_KERNEL_PDE_END; i++) {
+        if (target_dir[i] != boot_page_directory[i]) {
+            target_dir[i] = boot_page_directory[i];
+        }
+    }
+
+    vmm_unmap(VMM_TEMP_SYNC_SLOT);
+    return true;
+}
+
 void vmm_switch_directory(uint32_t *phys_dir) {
-    __asm__ volatile("mov %0, %%cr3" :: "r"((uint32_t)phys_dir) : "memory");
+    phys_addr_t target_phys = (phys_addr_t)phys_dir;
+    if (target_phys == 0 || (target_phys & (PAGE_SIZE - 1)) != 0) {
+        return;
+    }
+    if (!vmm_sync_kernel_pdes(target_phys)) {
+        return;
+    }
+    __asm__ volatile("mov %0, %%cr3" :: "r"(target_phys) : "memory");
 }

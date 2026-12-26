@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "kernel/pmm.h"
 
 #define KERNEL_VIRT_BASE 0xC0000000
 
@@ -43,5 +44,17 @@ uint32_t *vmm_clone_directory(void);
 uint32_t *vmm_clone_address_space(void);
 void vmm_destroy_directory(uint32_t *phys_dir);
 void vmm_switch_directory(uint32_t *phys_dir);
+
+/* Physical CR3 value currently loaded in the CPU (never cast to a dereferenceable
+ * kernel pointer because the identity mapping is removed during vmm_init()). */
+phys_addr_t vmm_get_current_cr3(void);
+
+/* Higher-half virtual pointer to the canonical kernel page directory
+ * (boot_page_directory). Use VIRT_TO_PHYS(vmm_get_kernel_directory()) for CR3. */
+uint32_t *vmm_get_kernel_directory(void);
+
+/* Reconcile target address space's kernel PDEs (768..1022) from the canonical
+ * kernel page directory, preserving PDE 1023 (recursive) and user PDEs 0..767. */
+bool vmm_sync_kernel_pdes(phys_addr_t target_phys_dir);
 
 #endif
