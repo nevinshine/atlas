@@ -1,10 +1,12 @@
 # Build artifacts
 *.o
+*.d
 *.bin
 *.iso
 *.img
 *.a
 a.out
+runtime/libc/tests/build/
 
 # Generated files
 ext2_blob.h

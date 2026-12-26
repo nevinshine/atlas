@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "../../src/env/env_internal.h"
-#include <runtime/boot.h>
+#include <atlas/boot.h>
 
 #define PRINT(msg) write(1, msg, strlen(msg))
 
@@ -16,8 +16,8 @@ int main() {
         NULL
     };
     
-    runtime_boot_t boot;
-    boot.boot.envp = mock_envp;
+    atlas_boot_info_t boot = {0};
+    boot.envp = mock_envp;
     
     __env_init(&boot);
     

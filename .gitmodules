@@ -1,0 +1,3 @@
+[submodule "runtime/ld"]
+	path = runtime/ld
+	url = https://github.com/nevinshine/aether.git
